@@ -5094,6 +5094,7 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
     // for all of them), the combine runs in plan order like the reference's axpy chain
     __shared__ unsigned long long s_ptr[8];
     __shared__ float s_w[8];
+    __shared__ uint8_t s_fetch[8];
     __shared__ float s_part[8][NR];
     __shared__ uint32_t s_tab[TabWords<TD>::n > 0 ? TabWords<TD>::n : 1];
 #if GLMF_SM60
@@ -5109,14 +5110,15 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
     if (threadIdx.x < 8) {
         s_ptr[threadIdx.x] = (int) threadIdx.x < k ? d.plan_ptr[threadIdx.x] : 0ull;
         s_w[threadIdx.x] = (int) threadIdx.x < k ? d.plan_w[threadIdx.x] : 0.0f;
+        s_fetch[threadIdx.x] = (d.down_phase != 0 && (int) threadIdx.x < k && d.fetch_src[threadIdx.x] != 0ull) ? 1 : 0;
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int r0 = rb0 * NR;
     const size_t drb = rbytes<TD>(n_ff);
-    {
-        float s[NR];
-        if (warp < k && s_ptr[warp] != 0ull) {
+    if (d.down_phase == 1) {
+        if (warp < k && s_ptr[warp] != 0ull && s_fetch[warp] == 0) {
+            float s[NR];
             const uint8_t* rows[NR];
 #pragma unroll
             for (int j = 0; j < NR; ++j) rows[j] = (const uint8_t*) s_ptr[warp] + down_off + (size_t) (r0 + j) * drb;
@@ -5132,6 +5134,40 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
             if constexpr (sm60_sign_on<TD>) rows_dot<TD, NR, true>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s, s_sg); else
 #endif
             rows_dot<TD, NR>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s);
+            if (lane == 0) {
+                float* dst = d.down_part + (size_t) warp * n_embd + r0;
+#pragma unroll
+                for (int j = 0; j < NR; ++j) dst[j] = s[j];
+            }
+        }
+        return;
+    }
+    {
+        float s[NR];
+        if (warp < k && s_ptr[warp] != 0ull) {
+            if (d.down_phase == 2 && s_fetch[warp] == 0) {
+                if (lane == 0) {
+                    const float* src = d.down_part + (size_t) warp * n_embd + r0;
+#pragma unroll
+                    for (int j = 0; j < NR; ++j) s[j] = src[j];
+                }
+            } else {
+                const uint8_t* rows[NR];
+#pragma unroll
+                for (int j = 0; j < NR; ++j) rows[j] = (const uint8_t*) s_ptr[warp] + down_off + (size_t) (r0 + j) * drb;
+                const uint32_t* tab = s_tab;
+#if defined(MAYA_USE_HIP)
+                if constexpr (GLOBAL) tab = TD == 16 ? (const uint32_t*) iq2xxs_grid :
+                                            TD == 18 ? (const uint32_t*) iq3xxs_grid : (const uint32_t*) iq2s_grid;
+                if constexpr (LUT) {
+                    rows_dot_rdna<TD, NR>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s_sign, s, DIRECT, WIDE);
+                } else
+#endif
+#if GLMF_SM60
+                if constexpr (sm60_sign_on<TD>) rows_dot<TD, NR, true>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s, s_sg); else
+#endif
+                rows_dot<TD, NR>(rows, hq + (size_t) warp * (n_ff / 32), n_ff, lane, tab, s);
+            }
         } else {
 #pragma unroll
             for (int j = 0; j < NR; ++j) s[j] = 0.0f;
@@ -7214,7 +7250,9 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
         a.n_ahead = std::min(n_ahead, kAhead);
         for (int i = 0; i < a.n_ahead; ++i) a.ahead_bias[i] = ahead_bias[i];
     }
-    const int blocks = 1 + (n_ff_sh + ROUTE_THREADS - 1) / ROUTE_THREADS;
+    const int blocks = (sh_gate != nullptr && sh_up != nullptr && sh_hq != nullptr && n_ff_sh > 0)
+                           ? 1 + (n_ff_sh + ROUTE_THREADS - 1) / ROUTE_THREADS
+                           : 1;
     // the glm-dsa instance only for what needs it (the HF normalisation, a bench seed); Maya's route: v1.1.56's kernel
     if (a.norm_mode != kRouteNormClamp || a.rand_seed != 0ull) moe_route_kernel<true><<<blocks, ROUTE_THREADS, 0, s>>>(a);
     else moe_route_kernel<false><<<blocks, ROUTE_THREADS, 0, s>>>(a);
@@ -7325,7 +7363,7 @@ void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaS
 }
 
 void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
-    moe_fetch_copy_engine_kernel<<<128, 128, 0, s>>>(d, k, (blob_bytes + 15) / 16);
+    moe_fetch_copy_engine_kernel<<<24, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch_resident_copy_engine");
 }
 

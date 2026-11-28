@@ -308,6 +308,8 @@ struct MoeDev {
     int* plan_id = nullptr;                    // [8]
     unsigned long long* fetch_src = nullptr;   // [8] host-mapped source (0 = nothing to fetch for entry i)
     int gate_phase = 0;    // 0: all experts; 1: resident only; 2: fetched only
+    int down_phase = 0;    // 0: all experts + combine; 1: resident -> down_part; 2: fetched + ordered combine
+    float* down_part = nullptr;        // [8 * n_embd] bit-exact per-expert down scratch for 2-phase overlap
     bool direct_ram_weights = false;   // Scratch misses read mapped weights in the dot kernels.
     SoftVictim* soft_vic = nullptr;    // [n_layers * kSoftVictims] live soft-victim slots (nullptr: hard spares)
     bool dual_ema = false;             // dcnt[] holds host-uploaded quantized Dual-EMA heat (scale 1024)

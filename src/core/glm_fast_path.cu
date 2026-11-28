@@ -1098,6 +1098,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 8 * 16 + (size_t) (g.arch == GlmArch::GlmDsa ? gf::kMaxEmbd : 4096) * 4 + 4 * 256 + (size_t) g.n_expert * 4 + 256 + 4 * 256;
         need += (size_t) gf::kAhead * g.n_expert * sizeof(float) + 256 + (size_t) E * sizeof(float) + 256;
         need += (size_t) g.n_sel_max() * sizeof(int) + 256;   // slot_cells
+        need += (size_t) 8 * E * sizeof(float) + 256;          // md.down_part (2-phase fork-join overlap)
     }
     if (cudaMalloc(&F->arena, need) != cudaSuccess) {
         err = "glm fast: the activation arena did not allocate";
@@ -1159,6 +1160,7 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->md.n_keys = F->n_keys;
     F->md.scratch = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
     F->md.fetch_src = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
+    F->md.down_part = fa_take(at, (size_t) 8 * E);
     for (int b2 = 0; b2 < 2; ++b2) {
         F->pf_buf[b2] = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
         F->pf_n_buf[b2] = (int*) fa_take_b(at, 64);
@@ -7533,6 +7535,64 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
                    g.n_embd, g.n_expert};
         ah_bias[d] = La.router_bias;
         ++n_ah;
+    }
+    // MAYA_GLM_FORK_OVERLAP=1: GPU-native fork-join inside the CUDA graph — run tiny router first, then fork
+    // moe_fetch onto F->ps (or CE via resident_copy_stream) while the main stream computes sh_gate/sh_up, sh_swiglu,
+    // sh_down, and resident experts' gate_up + down (stored in md.down_part for 100% bit-exact ordered combine).
+    static const int fork_ovl = [] {
+        const char* v = getenv("MAYA_GLM_FORK_OVERLAP");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    if (fork_ovl > 0 && F->ram_mirror && !pred && n_ah == 0 && !Ly.exl3 && !F->all_resident && !mtp_dec_ && !dflash_on_) {
+        if (!gf::mv(&j[0], 1, s)) { err = "glm fast: router"; return false; }
+        if (F->prof_on) F->mark("router_mv");
+        gf::MoeDev md = F->md;
+        md.pf_src = F->pf_buf[il & 1];
+        md.pf_dst = F->pf_buf[il & 1] + 8;
+        md.pf_n = F->pf_n_buf[il & 1];
+        md.resident_copy_done = F->resident_copy_done;
+        const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
+        fast_moe_route(il, {F->x, F->xq, F->rlog, nullptr, nullptr, F->ffn}, md, nullptr, false, 0, ah_bias, lane);
+        if (F->prof_on) F->mark("moe_route");
+        ++F->expected;
+        // Branch A: launch PCIe fetch asynchronously on F->ps (unless Copy Engine is handling it via fast_service)
+        if (md.resident_copy_done == nullptr) {
+            cudaEventRecord(F->ev_pred, s);
+            cudaStreamWaitEvent(F->ps, F->ev_pred, 0);
+            gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ps);
+            cudaEventRecord(F->ev_pf, F->ps);
+        }
+        // Branch B: run shared expert + resident experts concurrently on main compute stream s
+        if (!gf::mv(&j[1], 2, s)) { err = "glm fast: shared expert gu"; return false; }
+        if (F->prof_on) F->mark("shexp_gu_mv");
+        gf::swiglu_q8(F->sh_g, F->sh_u, g.swiglu_shexp, FFs, F->sh_hq, s);
+        if (F->prof_on) F->mark("shexp_swiglu");
+        md.gate_phase = 1;
+        gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
+                        Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+        if (F->prof_on) F->mark("moe_gate_res");
+        md.down_phase = 1;
+        gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+        if (F->prof_on) F->mark("moe_down_res");
+        // Join: wait for fetched experts to arrive
+        if (md.resident_copy_done != nullptr)
+            gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
+        else
+            cudaStreamWaitEvent(s, F->ev_pf, 0);
+        if (F->prof_on) F->mark("moe_fetch_join");
+        // Phase 2: fetched experts + bit-exact ordered combine
+        md.gate_phase = 2;
+        gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
+                        nullptr, 0, nullptr, 0, nullptr, s);
+        if (F->prof_on) F->mark("moe_gate_fetch");
+        md.down_phase = 2;
+        gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+        if (F->prof_on) F->mark("moe_down_fetch");
+        if (cpu_wait && md.cpu_seq != nullptr) {
+            gf::moe_cpu_wait(md, g.n_embd, F->ffn, s);
+            if (F->prof_on) F->mark("moe_cpu_wait");
+        }
+        return true;
     }
     if (!gf::mv(j, nj, s)) { err = "glm fast: router / shared expert"; return false; }
     if (F->prof_on) F->mark("router_shexp_mv");
