@@ -8,6 +8,9 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "maya/kernels/exl3.hpp"
+#if !defined(MAYA_USE_HIP)
+#include "glm_resident_fetch.cuh"
+#endif
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
 #include <cstring>
@@ -7185,6 +7188,22 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
     }
     moe_fetch_kernel<<<sms, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch");
+}
+
+void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
+#if !defined(MAYA_USE_HIP)
+    if (blob_bytes % sizeof(uint4) == 0 && k > 0 && k <= 8) {
+        int device = 0, blocks = 0;
+        if (cudaGetDevice(&device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&blocks, cudaDevAttrMultiProcessorCount, device) == cudaSuccess && blocks >= k) {
+            maya::kernels::glm_resident_fetch::grouped<uint4><<<blocks, 128, 0, s>>>(
+                d.fetch_src, d.plan_ptr, k, blob_bytes / sizeof(uint4));
+            launch_check("moe_fetch_resident_grouped");
+            return;
+        }
+    }
+#endif
+    moe_fetch(d, k, blob_bytes, s);
 }
 
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s) {

@@ -7359,7 +7359,14 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     } else if (!empty) {
         gf::moe_wait(md, g.n_embd, s);
         if (F->prof_on) F->mark("moe_wait");
-        gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
+        static const bool grouped_fetch = [] {
+            const char* value = getenv("MAYA_GLM_GROUPED_FETCH");
+            return value != nullptr && std::atoi(value) != 0;
+        }();
+        if (grouped_fetch && F->ram_resident && !rows)
+            gf::moe_fetch_resident_grouped(md, g.n_exp_used, Ly.blob, s);
+        else
+            gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
         if (F->prof_on) F->mark("moe_fetch");
     }
     if (pf && pf_at == 1) issue_prefetch();
