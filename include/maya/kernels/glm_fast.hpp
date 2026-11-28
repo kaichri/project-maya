@@ -308,6 +308,22 @@ struct DevRouteRec {
     int ids[8];
     unsigned long long promo_ptr[8];
 };
+constexpr int kAttnPfMax = 3;
+/// Self-layer attention-overlapped prefetch state (device memory, single instance per GPU).
+struct AttnPfState {
+    int n;
+    int layer;
+    int ids[kAttnPfMax];
+    unsigned long long src[kAttnPfMax];
+    unsigned long long dst[kAttnPfMax];
+    unsigned int phase2_mask;
+    unsigned long long d2d_src[8];
+    unsigned long long d2d_dst[8];
+    unsigned long long stat_issued;
+    unsigned long long stat_hits;
+    unsigned long long stat_layers;
+    unsigned long long stat_top_hits;
+};
 /// The per-device routing state (device memory unless noted).
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
@@ -324,6 +340,7 @@ struct MoeDev {
     bool direct_ram_weights = false;   // Scratch misses read mapped weights in the dot kernels.
     SoftVictim* soft_vic = nullptr;    // [n_layers * kSoftVictims] live soft-victim slots (nullptr: hard spares)
     DevRouteRec* dev_routes = nullptr; // [n_layers] device route records when zero-fence mode is active
+    AttnPfState* apf = nullptr;        // self-layer attention-overlapped prefetch state (nullptr: off)
     bool dual_ema = false;             // dcnt[] holds host-uploaded quantized Dual-EMA heat (scale 1024)
     bool ema_rank_w = true;            // weight EMA increment by router rank 0..7
     unsigned long long* pf_src = nullptr;      // [8] the NEXT layer's predicted experts being prefetched: source,
@@ -500,6 +517,15 @@ void moe_cpu_wait(const MoeDev& d, int n_embd, float* out, cudaStream_t s);
 void moe_cpu_wait_streams(const MoeDev& d, int n_embd, const float* post, float* R, int hc, cudaStream_t s);
 /// The side stream's copy of the prefetch list (pf_src -> pf_dst, pf_n entries of blob_bytes each).
 void moe_prefetch(const MoeDev& d, size_t blob_bytes, cudaStream_t s);
+/// Self-layer attention-overlapped prefetch: router prediction on attn_norm x (optionally rescaled by ffn_norm/attn_norm),
+/// missing-expert plan into staging slots, and async side-stream PCIe copy concurrent with Attention.
+void attn_pred_router(const void* router_w, int router_type, const float* x, const float* attn_norm,
+                      const float* ffn_norm, int n_embd, int n_expert, float* logits_out, bool rescale_norm,
+                      cudaStream_t s);
+void moe_attn_pf_plan(const float* logits, const float* bias, int n_expert, int k, int layer, const MoeDev& d,
+                      unsigned long long stage_base, size_t stage_stride, int max_pf, int pf_rank, cudaStream_t s);
+void moe_attn_pf_copy(const AttnPfState* apf, size_t blob_bytes, int blocks, cudaStream_t s);
+void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s);
 /// MAYA_GLM_PF_CE: need = (this route prefetched anything) ? its seq : 0 - read after the route, on its stream
 void moe_pf_need(const MoeDev& d, unsigned int* need, cudaStream_t s);
 /// MAYA_GLM_PF_CE: hold the stream until flag reaches need (no-op for need 0; gives up after ~25 s)

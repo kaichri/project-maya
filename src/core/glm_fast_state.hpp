@@ -1056,6 +1056,18 @@ struct Glm5Model::FastState {
     gf::DevRouteRec* dev_routes_d = nullptr; // device [n_layers]
     gf::DevRouteRec* dev_routes_h = nullptr; // pinned [n_layers]
     std::vector<unsigned int> dev_route_last_seq; // [n_layers] last consumed seq per layer
+    // Self-layer attention-overlapped prefetch (MAYA_GLM_ATTN_PF_N=1..3)
+    int attn_pf_n = 0;                       // predicted misses prefetched during KDA Attention (0..kAttnPfMax)
+    int attn_pf_dsa_n = 0;                   // predicted misses prefetched during DSA Attention (0..kAttnPfMax)
+    int attn_pf_rank = 4;                    // only prefetch misses within top attn_pf_rank predicted experts
+    int attn_pf_blocks = 16;                 // SM blocks for side-stream attention prefetch copy
+    bool attn_pf_rescale = true;             // rescale F->x by ffn_norm / attn_norm before router prediction
+    uint8_t* apf_stage = nullptr;            // device [max(attn_pf_n, attn_pf_dsa_n) * apf_stage_stride]
+    size_t apf_stage_stride = 0;
+    gf::AttnPfState* apf_d = nullptr;        // device AttnPfState
+    cudaEvent_t ev_pred2 = nullptr;          // fork event for attention prefetch
+    cudaEvent_t ev_pf2 = nullptr;            // join event for DSA attention prefetch before ffn_body graph
+    cudaEvent_t ev_d2d = nullptr;            // join event for deferred VRAM-to-VRAM promotion copy
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)

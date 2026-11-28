@@ -910,7 +910,10 @@ bool Glm5Model::fast_setup(std::string& err) {
         cudaStreamCreateWithFlags(&F->ps, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_hop, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pred, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&F->ev_pred2, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pf, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&F->ev_pf2, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&F->ev_d2d, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pf_prev, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_done, cudaEventDisableTiming) != cudaSuccess) {
         err = "glm fast: streams/events did not create";
@@ -1328,6 +1331,37 @@ bool Glm5Model::fast_setup(std::string& err) {
             unsigned long long sp[8];
             for (int i = 0; i < 8; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
             cudaMemcpy(F->md.scratch, sp, sizeof sp, cudaMemcpyHostToDevice);
+        }
+        // Self-layer attention-overlapped prefetch staging slots (MAYA_GLM_ATTN_PF_N=1..3)
+        if (const char* apn = getenv("MAYA_GLM_ATTN_PF_N"))
+            F->attn_pf_n = std::max(0, std::min(gf::kAttnPfMax, std::atoi(apn)));
+        if (const char* apdn = getenv("MAYA_GLM_ATTN_PF_DSA_N"))
+            F->attn_pf_dsa_n = std::max(0, std::min(gf::kAttnPfMax, std::atoi(apdn)));
+        else
+            F->attn_pf_dsa_n = F->attn_pf_n;
+        if (const char* apr = getenv("MAYA_GLM_ATTN_PF_RANK"))
+            F->attn_pf_rank = std::max(1, std::min(8, std::atoi(apr)));
+        if (const char* apb = getenv("MAYA_GLM_ATTN_PF_BLOCKS"))
+            F->attn_pf_blocks = std::max(1, std::min(128, std::atoi(apb)));
+        if (const char* aprs = getenv("MAYA_GLM_ATTN_PF_RESCALE"))
+            F->attn_pf_rescale = std::atoi(aprs) != 0;
+        const int apf_slots = std::max(F->attn_pf_n, F->attn_pf_dsa_n);
+        if (apf_slots > 0) {
+            F->apf_stage_stride = sstride;
+            if (cudaMalloc(&F->apf_stage, (size_t) apf_slots * sstride) != cudaSuccess ||
+                cudaMalloc((void**) &F->apf_d, sizeof(gf::AttnPfState)) != cudaSuccess) {
+                err = "glm fast: attention prefetch staging did not allocate";
+                return false;
+            }
+            gf::AttnPfState init{};
+            init.layer = -1;
+            cudaMemcpy(F->apf_d, &init, sizeof(init), cudaMemcpyHostToDevice);
+            F->scratch_bytes += (size_t) apf_slots * sstride;
+            F->md.apf = F->apf_d;
+            std::fprintf(stderr, "glm fast: CUDA%d attention-overlapped self-layer prefetch enabled "
+                                 "(kda_n=%d, dsa_n=%d, rank<=%d, blocks=%d, rescale=%d, stage=%.1f MB)\n",
+                         dev_, F->attn_pf_n, F->attn_pf_dsa_n, F->attn_pf_rank, F->attn_pf_blocks,
+                         (int) F->attn_pf_rescale, (double) ((size_t) apf_slots * sstride) / 1e6);
         }
         // MAYA_GLM_GROUP_EXPERTS (the batched rows' experts, each once for its group: glm_rows.cu): every row of a
         // group routes before the group's experts run, so a row's fetched experts cannot share the 8 slots above (the
@@ -5270,6 +5304,19 @@ void Glm5Model::fast_destroy() {
     if (F->dheat_h) cudaFreeHost(F->dheat_h);
     if (F->soft_vic_h) cudaFreeHost(F->soft_vic_h);
     if (F->soft_vic_d) cudaFree(F->soft_vic_d);
+    if (F->apf_d) {
+        gf::AttnPfState st{};
+        if (cudaMemcpy(&st, F->apf_d, sizeof(st), cudaMemcpyDeviceToHost) == cudaSuccess && st.stat_layers > 0) {
+            const double acc = st.stat_issued > 0 ? 100.0 * (double) st.stat_hits / (double) st.stat_issued : 0.0;
+            const double toks = std::max(1.0, (double) st.stat_layers / 42.0);
+            std::fprintf(stderr, "glm attn-prefetch CUDA%d: layers %llu, issued %llu (%.2f/tok), hits %llu (%.2f/tok, %.1f%% accuracy)\n",
+                         dev_, (unsigned long long) st.stat_layers, (unsigned long long) st.stat_issued,
+                         (double) st.stat_issued / toks, (unsigned long long) st.stat_hits,
+                         (double) st.stat_hits / toks, acc);
+        }
+        cudaFree(F->apf_d);
+    }
+    if (F->apf_stage) cudaFree(F->apf_stage);
     if (F->dev_routes_h) cudaFreeHost(F->dev_routes_h);
     if (F->dev_routes_d) cudaFree(F->dev_routes_d);
     if (F->spec_live_h) cudaFreeHost(F->spec_live_h);   // (MAYA_GLM_SPEC_CANCEL)
@@ -5413,7 +5460,10 @@ void Glm5Model::fast_destroy() {
     if (F->ev_hop) cudaEventDestroy(F->ev_hop);
     if (F->ev_done) cudaEventDestroy(F->ev_done);
     if (F->ev_pred) cudaEventDestroy(F->ev_pred);
+    if (F->ev_pred2) cudaEventDestroy(F->ev_pred2);
     if (F->ev_pf) cudaEventDestroy(F->ev_pf);
+    if (F->ev_pf2) cudaEventDestroy(F->ev_pf2);
+    if (F->ev_d2d) cudaEventDestroy(F->ev_d2d);
     if (F->ev_pf_prev) cudaEventDestroy(F->ev_pf_prev);
     if (F->cs) cudaStreamDestroy(F->cs);
     if (F->copy) cudaStreamDestroy(F->copy);
@@ -7656,6 +7706,11 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
             cudaStreamWaitEvent(F->ps, F->ev_pred, 0);
             gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ps);
             cudaEventRecord(F->ev_pf, F->ps);
+            if (md.apf != nullptr) {
+                // Deferred VRAM-to-VRAM promote runs on F->ps AFTER ev_pf (concurrent with Phase 2 compute!)
+                gf::moe_attn_pf_d2d(md.apf, g.n_exp_used, Ly.blob, F->ps);
+                cudaEventRecord(F->ev_d2d, F->ps);
+            }
         }
         // Branch B: run shared expert + resident experts concurrently on main compute stream s
         if (!gf::mv(&j[1], 2, s)) { err = "glm fast: shared expert gu"; return false; }
@@ -7683,6 +7738,8 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         md.down_phase = 2;
         gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
         if (F->prof_on) F->mark("moe_down_fetch");
+        if (md.resident_copy_done == nullptr && md.apf != nullptr)
+            cudaStreamWaitEvent(s, F->ev_d2d, 0);
         if (cpu_wait && md.cpu_seq != nullptr) {
             gf::moe_cpu_wait(md, g.n_embd, F->ffn, s);
             if (F->prof_on) F->mark("moe_cpu_wait");
@@ -7976,6 +8033,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     const bool dev_route_active = F->dev_route_on && fork_ovl_gl > 0 && F->ram_mirror && F->max_pf == 0 &&
                                   F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
                                   F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_;
+    const bool apf_active = (F->attn_pf_n > 0 || F->attn_pf_dsa_n > 0) && fork_ovl_gl > 0 && F->ram_mirror &&
+                            F->max_pf == 0 && F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
+                            F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_ &&
+                            F->apf_d != nullptr && F->apf_stage != nullptr;
     for (int il = l0_; il < l1_; ++il) {
         const auto& Ly = F->L[(size_t) il];
         const bool pf_in = pf_pending;
@@ -8020,6 +8081,20 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             const std::string Ls = std::to_string(il);
             if (il != l0_) fast_dump(s, "l_out-" + std::to_string(il - 1), Rc, (int64_t) g.hc * g.n_embd);
             fast_dump(s, "attn_norm-" + Ls, F->x, g.n_embd);
+        }
+        // Self-layer attention-overlapped prefetch: predict layer il's missing experts right after hc_attn(il)
+        // and fork PCIe copy onto F->ps concurrently with ALL of Attention (KDA or DSA)!
+        const int npf_layer = (apf_active && Ly.moe && !Ly.exl3) ? (Ly.recr ? F->attn_pf_n : F->attn_pf_dsa_n) : 0;
+        if (npf_layer > 0) {
+            gf::attn_pred_router(Ly.router_w, Ly.router_type, F->x, Ly.attn_norm, Ly.ffn_norm,
+                                 g.n_embd, g.n_expert, F->plog, F->attn_pf_rescale, s);
+            gf::moe_attn_pf_plan(F->plog, Ly.router_bias, g.n_expert, g.n_exp_used, il, F->md,
+                                 (unsigned long long) F->apf_stage, F->apf_stage_stride, npf_layer, F->attn_pf_rank, s);
+            cudaEventRecord(F->ev_pred2, s);
+            cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
+            gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
+            if (!Ly.recr) cudaEventRecord(F->ev_pf2, F->ps);
+            if (F->prof_on) F->mark("attn_pf_launch");
         }
 
         if (Ly.recr) {
@@ -8067,6 +8142,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (F->prof_on) F->mark("kda_out_mv");
         } else {
             if (!fast_dsa(il, p, err)) return false;
+            if (npf_layer > 0) cudaStreamWaitEvent(s, F->ev_pf2, 0);
         }
         if (tp_on()) tp_all_reduce(F->mixer, s);   // tensor parallel: the members' mixer parts, summed (glm_tp.cu)
 
