@@ -289,13 +289,24 @@ void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq,
 // array (tab at [0, N), rtab at [N, 2N), spares at [2N, 2N + n_layers * kSpares)) so a single update
 // kernel applies the host's between-token edits.
 constexpr int kSpares = 3;
-constexpr int kSoftVictims = 4;
+constexpr int kSoftVictims = 6;
 /// A soft-spare candidate: stays live and hittable in `tab` until moe_route_kernel overwrites it in place.
 /// exp_id < 0 means a kFree slot (no eviction needed, score == 0).
 struct SoftVictim {
     unsigned long long ptr;
     int exp_id;
     unsigned int score;
+};
+/// Compact device-resident route record (avoids 42x PCIe writes + 84x __threadfence_system() per token
+/// when ram_mirror + CPU_PLAN=000000000; copied in one ~5 KB D2H transfer alongside argmax).
+struct DevRouteRec {
+    unsigned int seq;
+    int layer;
+    unsigned int fetch_mask;
+    unsigned int promo_mask;
+    unsigned int skip_mask;
+    int ids[8];
+    unsigned long long promo_ptr[8];
 };
 /// The per-device routing state (device memory unless noted).
 struct MoeDev {
@@ -312,6 +323,7 @@ struct MoeDev {
     float* down_part = nullptr;        // [8 * n_embd] bit-exact per-expert down scratch for 2-phase overlap
     bool direct_ram_weights = false;   // Scratch misses read mapped weights in the dot kernels.
     SoftVictim* soft_vic = nullptr;    // [n_layers * kSoftVictims] live soft-victim slots (nullptr: hard spares)
+    DevRouteRec* dev_routes = nullptr; // [n_layers] device route records when zero-fence mode is active
     bool dual_ema = false;             // dcnt[] holds host-uploaded quantized Dual-EMA heat (scale 1024)
     bool ema_rank_w = true;            // weight EMA increment by router rank 0..7
     unsigned long long* pf_src = nullptr;      // [8] the NEXT layer's predicted experts being prefetched: source,

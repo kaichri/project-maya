@@ -1051,6 +1051,11 @@ struct Glm5Model::FastState {
     unsigned int* dheat_h = nullptr;         // pinned [n_keys] quantized Dual-EMA heat
     gf::SoftVictim* soft_vic_h = nullptr;    // pinned [n_layers * kSoftVictims]
     gf::SoftVictim* soft_vic_d = nullptr;    // device [n_layers * kSoftVictims]
+    bool dev_route_on = false;               // MAYA_GLM_DEV_ROUTE=1: zero-fence device route records
+    bool dev_route_pending = false;          // true when current token wrote dev_routes_d
+    gf::DevRouteRec* dev_routes_d = nullptr; // device [n_layers]
+    gf::DevRouteRec* dev_routes_h = nullptr; // pinned [n_layers]
+    std::vector<unsigned int> dev_route_last_seq; // [n_layers] last consumed seq per layer
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)

@@ -4548,6 +4548,25 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         }
         a.d.fetch_src[tid] = on ? s_fsrc[tid] : 0ull;
     }
+    // Zero-host-fence device route record path (ram_mirror + CPU_PLAN=0 + no disk miss):
+    // writes a 112-byte record to device L2/VRAM, skipping PCIe writes and both __threadfence_system()!
+    if (a.d.dev_routes != nullptr && s_mask == 0u && s_cpu == 0u && a.d.resident_copy_done == nullptr && s_npf == 0) {
+        DevRouteRec* dr = a.d.dev_routes + a.layer;
+        if (tid == 0) {
+            dr->seq = s_seq;
+            dr->layer = a.layer;
+            dr->fetch_mask = s_fetch;
+            dr->promo_mask = s_promo;
+            dr->skip_mask = s_skip;
+        } else if (tid >= 32 && tid < 40) {
+            const int i = tid - 32;
+            const bool on = i < a.k;
+            dr->ids[i] = on ? s_ids[i] : 0;
+            dr->promo_ptr[i] = on ? s_pp[i] : 0ull;
+        }
+        if (a.prof != nullptr && tid == 0) atomicAdd(a.prof + 15, 1ull);
+        return;
+    }
     MoeRequest* rq = ring_entry(a.d.ring, s_seq, a.d.ring_n, a.d.ring_stride);
     if (s_cpu != 0u && !a.fast)
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
