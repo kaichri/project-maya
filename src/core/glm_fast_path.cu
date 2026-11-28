@@ -7489,7 +7489,7 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     }
     if (pf && pf_at == 2) issue_prefetch();
     if (pf) {
-        std::swap(F->ev_pf, F->ev_pf_prev);   // the next layer waits on THIS layer's prefetch
+        if (!F->pf_ce) std::swap(F->ev_pf, F->ev_pf_prev);   // this layer's event becomes the previous one
         pf_pending = true;
     }
     return true;
@@ -7524,10 +7524,21 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     bool pf_pending = false;
     float* Rc = state_;
     float* Ro = state_ + (int64_t) g.hc * g.n_embd;
+    static const bool graph_prefetch_enabled = [] {
+        const char* value = getenv("MAYA_GLM_GRAPH_PREFETCH");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    // The service thread submits these copies; the captured stream only publishes the need and polls
+    // its device-side completion ticket. Request overrides launch directly so graphs retain fixed arguments.
+    const bool graph_prefetch = graph_prefetch_enabled && F->max_pf > 0 && F->pf_ce && F->ram_resident &&
+                                n_parts_ == 1 && F->win.pipe_t < 0 && !mtp_dec_ && !dflash_on_ &&
+                                glmknob::raw(glmknob::PrefetchN) == glmknob::kStart &&
+                                glmknob::raw(glmknob::PrefetchAt) == glmknob::kStart &&
+                                glmknob::raw(glmknob::PrefetchRank) == glmknob::kStart;
     // the decode layers as CUDA graphs (kda_graph_wanted): a graphs=0 request, the spec gate, profiling, dumps,
     // prefetch, lookahead and the DFlash capture launch directly; so does an engine whose capture once failed
     bool graphs = kda_graph_wanted() && !tp_on() && !F->kda_graph_broken && (F->win.pipe_t < 8) && !F->spec_gate &&
-                  !F->prof_on && !dumps && F->max_pf == 0 && F->n_ahead == 0 &&
+                  !F->prof_on && !dumps && (F->max_pf == 0 || graph_prefetch) && F->n_ahead == 0 &&
                   getenv("GLM_DUMP_H") == nullptr && cap_d_ == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
     // the route kernel's per-request arguments, in the graphs' key (fast_moe_route reads the same values)
     const int key_pm = glmknob::get(glmknob::PromoteMin, -1);
@@ -7565,6 +7576,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     if (F->prof_on) F->mark("start");
     for (int il = l0_; il < l1_; ++il) {
         const auto& Ly = F->L[(size_t) il];
+        const bool pf_in = pf_pending;
+        const bool pf_out = graph_prefetch && Ly.moe && il + 1 < l1_ && F->L[(size_t) il + 1].moe;
         // a pipelined window's token: is it past a wrong draft by now (its heavy kernels then do nothing).  The
         // window's first token never is (the first wrong draft is token 1 or later): its first layer here clears the
         // flag a cancelled token may have left, and its other layers go without the gate (a host-memory read each)
@@ -7714,9 +7727,13 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (!graph_fallback(err)) return false;
                 Rc = rc0;   // (the capture ran the host's swaps; nothing ran on the device)
                 Ro = ro0;
+                pf_pending = pf_in;
                 return ffn_body();
             }
-            if (replayed) std::swap(Rc, Ro);
+            if (replayed) {
+                std::swap(Rc, Ro);
+                if (Ly.moe) pf_pending = pf_out;
+            }
             return true;
         }
         return ffn_body();
@@ -7730,6 +7747,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (!graph_fallback(err)) return false;
                 Rc = rc0;
                 Ro = ro0;
+                pf_pending = pf_in;
                 if (!body()) return false;
             }
             // Capture executes the host pointer swaps; replay only executes device
@@ -7737,6 +7755,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (replayed) {
                 if (il != l0_) std::swap(Rc, Ro);
                 std::swap(Rc, Ro);
+                if (Ly.moe) pf_pending = pf_out;
             }
         } else if (!body()) {
             return false;
