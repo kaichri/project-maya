@@ -887,6 +887,18 @@ bool Glm5Model::fast_setup(std::string& err) {
     // ram_slack slots per MoE layer so it holds EVERY expert VRAM does not; nothing is ever dropped to disk and the
     // start fails when the tier cannot hold them all - the disk is the pack's home, never a read source at runtime
     F->ram_resident = getenv("MAYA_GLM_RAM_RESIDENT") != nullptr && std::atoi(getenv("MAYA_GLM_RAM_RESIDENT")) != 0;
+#if !defined(MAYA_USE_HIP)
+    const char* resident_ce = getenv("MAYA_GLM_RESIDENT_COPY_ENGINE");
+    if (resident_ce && std::atoi(resident_ce) != 0 && F->ram_resident && g.mhc() && n_parts_ == 1 && F->max_pf == 0) {
+        if (!glmfast::cuda_ok(cudaStreamCreateWithFlags(&F->resident_copy_stream, cudaStreamNonBlocking), "resident copy stream", err) ||
+            !glmfast::cuda_ok(cudaMalloc(&F->resident_copy_done, sizeof(*F->resident_copy_done)), "resident copy flag", err) ||
+            !glmfast::cuda_ok(cudaHostAlloc(&F->resident_copy_ticket, gf::kRingSize * sizeof(*F->resident_copy_ticket),
+                                           cudaHostAllocPortable), "resident copy ticket", err) ||
+            !glmfast::cuda_ok(cudaMemset(F->resident_copy_done, 0, sizeof(*F->resident_copy_done)), "initialize resident copy flag", err))
+            return false;
+        std::fprintf(stderr, "glm fast: CUDA%d resident expert copy-engine prototype enabled\n", dev_);
+    }
+#endif
     if (const char* rs = getenv("MAYA_GLM_RAM_SLACK")) F->ram_slack = std::max(0, std::atoi(rs));
     else if (F->ram_resident) F->ram_slack = 16;
     if (cudaStreamCreateWithFlags(&F->cs, cudaStreamNonBlocking) != cudaSuccess ||
@@ -5216,6 +5228,12 @@ void Glm5Model::fast_destroy() {
                      (unsigned long long) F->kda_graphs.replays,
                      (unsigned long long) F->kda_graphs.invalidations);
     F->kda_graphs.clear();   // before the graph's buffers and streams are freed
+    if (F->resident_copy_stream) {
+        cudaStreamSynchronize(F->resident_copy_stream);
+        cudaStreamDestroy(F->resident_copy_stream);
+    }
+    if (F->resident_copy_done) cudaFree(F->resident_copy_done);
+    if (F->resident_copy_ticket) cudaFreeHost(F->resident_copy_ticket);
     for (auto& R : F->rc)
         if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n * R.stride);
         else
@@ -5701,6 +5719,30 @@ void Glm5Model::fast_service() {
         std::atomic_thread_fence(std::memory_order_acquire);
         F->svc_next.store(next, std::memory_order_relaxed);   // (the stall report's view of this thread)
         F->svc_phase.store(1, std::memory_order_relaxed);
+        if (F->resident_copy_stream && rq->error == 0 && rq->resident_copy_mask != 0) {
+            const int layer = rq->layer;
+            const auto& ram = F->rc[(size_t) F->layer_rc[(size_t) layer]];
+            const size_t bytes = F->L[(size_t) layer].blob;
+            bool copied = true;
+            for (int i = 0; i < g_.n_exp_used; ++i) {
+                if ((rq->resident_copy_mask & (1u << i)) == 0) continue;
+                const int slot = F->ram_of[(size_t) layer * g_.n_expert + rq->ids[i]];
+                if (slot < 0 || rq->pf_ptr[i] == 0 ||
+                    cudaMemcpyAsync(reinterpret_cast<void*>(rq->pf_ptr[i]), ram.slot((size_t) slot), bytes,
+                                    cudaMemcpyHostToDevice, F->resident_copy_stream) != cudaSuccess) {
+                    copied = false;
+                    (void) cudaGetLastError();
+                    break;
+                }
+            }
+            // The fallback can start only after every queued DMA is finished. The ticket is ordered after all
+            // copies even on error; the graph will reject a request if the completion word never arrives.
+            auto* ticket = F->resident_copy_ticket + (sq % gf::kRingSize);
+            *ticket = (static_cast<unsigned long long>(sq) << 32) | (copied ? 1ull : 2ull);
+            if (cudaMemcpyAsync(F->resident_copy_done, ticket, sizeof(*ticket), cudaMemcpyHostToDevice,
+                                F->resident_copy_stream) != cudaSuccess ||
+                (cudaStreamQuery(F->resident_copy_stream) == cudaErrorNotReady)) (void) cudaGetLastError();
+        }
         // MAYA_GLM_PF_CE: this route's prefetch copies first, on the copy engine, then its seq into the flag on the
         // same stream (the flag lands after the experts; the next layer waits for it)
         if (F->pf_ce && rq->error == 0 && rq->pf_n > 0 && rq->layer + 1 < (int) F->layer_rc.size() &&
@@ -7318,6 +7360,7 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     md.pf_src = F->pf_buf[il & 1];
     md.pf_dst = F->pf_buf[il & 1] + 8;
     md.pf_n = F->pf_n_buf[il & 1];
+    md.resident_copy_done = rows || mtp_dec_ || dflash_on_ ? nullptr : F->resident_copy_done;
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
     fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane);
@@ -7363,7 +7406,9 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
             const char* value = getenv("MAYA_GLM_GROUPED_FETCH");
             return value != nullptr && std::atoi(value) != 0;
         }();
-        if (grouped_fetch && F->ram_resident && !rows)
+        if (md.resident_copy_done)
+            gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
+        else if (grouped_fetch && F->ram_resident && !rows)
             gf::moe_fetch_resident_grouped(md, g.n_exp_used, Ly.blob, s);
         else
             gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);

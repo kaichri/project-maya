@@ -4493,7 +4493,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             q->win = a.win;
             q->win_n = a.win_n;
             q->win_rows = a.win_rows;
-            q->pad_ = 0;
+            q->resident_copy_mask = a.d.resident_copy_done && s_mask == 0 ? s_fetch : 0u;
             q->skip_mask = s_skip;
             q->pf_n = s_npf;
             rq->layer = a.layer;
@@ -4506,7 +4506,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             q->pred[i] = on ? s_pred[i] : 0;
             q->cpu_src[i] = on ? s_cs[i] : 0ull;
             q->pf_ids[i] = i < s_npf ? s_pfid[i] : 0;
-            q->pf_ptr[i] = i < s_npf ? s_pfptr[i] : 0ull;
+            q->pf_ptr[i] = a.d.resident_copy_done && on ? s_plan[i] : i < s_npf ? s_pfptr[i] : 0ull;
         } else if (tid >= 64 && tid < 64 + kAhead * 8) {
             const int d2 = (tid - 64) / 8, i = (tid - 64) % 8;
             q->ahead[d2][i] = d2 < a.n_ahead && i < a.k ? s_ah[d2][i] : (short) -1;
@@ -4525,7 +4525,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         q->win = a.win;
         q->win_n = a.win_n;
         q->win_rows = a.win_rows;
-        q->pad_ = 0;
+        q->resident_copy_mask = a.d.resident_copy_done && s_mask == 0 ? s_fetch : 0u;
         q->skip_mask = s_skip;
         for (int i = 0; i < 8; ++i) {
             const bool on = i < a.k;   // (the entries past k as the host never reads them: zero)
@@ -4535,7 +4535,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             q->pred[i] = on ? s_pred[i] : 0;
             q->cpu_src[i] = on ? s_cs[i] : 0ull;
             q->pf_ids[i] = i < s_npf ? s_pfid[i] : 0;
-            q->pf_ptr[i] = i < s_npf ? s_pfptr[i] : 0ull;
+            q->pf_ptr[i] = a.d.resident_copy_done && i < a.k ? s_plan[i] : i < s_npf ? s_pfptr[i] : 0ull;
         }
         q->pf_n = s_npf;
         for (int d2 = 0; d2 < kAhead; ++d2)
@@ -4732,6 +4732,40 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
         uint4* t = (uint4*) d.plan_ptr[i];
         for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
             t[j] = s[j];
+    }
+}
+
+// A graph can wait on this device word while the service thread submits the copies on a separate stream.
+// Status 2 means the service drained any queued DMA before asking for the original GPU copy as a fallback.
+__global__ void moe_fetch_copy_engine_kernel(MoeDev d, int k, size_t n16) {
+    __shared__ bool fallback;
+    if (threadIdx.x == 0) {
+        fallback = *d.wait_seq != 0;
+        bool fetch = false;
+        for (int i = 0; i < k; ++i) fetch |= d.fetch_src[i] != 0;
+        if (fetch && !fallback) {
+            const unsigned int seq = *d.seq;
+            const auto* done = static_cast<const volatile unsigned long long*>(d.resident_copy_done);
+            const long long start = clock64();
+            unsigned long long value = *done;
+            while ((unsigned int) (value >> 32) != seq && clock64() - start < (1ll << 29)) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+#endif
+                value = *done;
+            }
+            if ((unsigned int) (value >> 32) == seq) fallback = (unsigned int) value == 2u;
+            else if (blockIdx.x == 0 && d.route_error != nullptr) *d.route_error = -1;
+        }
+    }
+    __syncthreads();
+    if (!fallback) return;
+    for (int i = 0; i < k; ++i) {
+        const auto* source = reinterpret_cast<const uint4*>(d.fetch_src[i]);
+        if (source == nullptr) continue;
+        auto* destination = reinterpret_cast<uint4*>(d.plan_ptr[i]);
+        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
+            destination[j] = source[j];
     }
 }
 
@@ -7204,6 +7238,11 @@ void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaS
     }
 #endif
     moe_fetch(d, k, blob_bytes, s);
+}
+
+void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
+    moe_fetch_copy_engine_kernel<<<128, 128, 0, s>>>(d, k, (blob_bytes + 15) / 16);
+    launch_check("moe_fetch_resident_copy_engine");
 }
 
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s) {

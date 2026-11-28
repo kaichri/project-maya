@@ -331,6 +331,7 @@ struct MoeDev {
     // (1 moe_wait, 2 the CPU lane's answer, 3 a deferred CPU answer, 4 a rows step's CPU answer, 5 wait_fetch), [2] the
     // seq it waited for, [3] the seq it saw.  Only written when a wait times out (~25-60 s): the stall report reads it
     unsigned int* wait_diag = nullptr;
+    const unsigned long long* resident_copy_done = nullptr;  // experimental CUDA copy-engine completion
 };
 /// The widest residual the host-mapped routing structs below carry (glm5-next 4096, glm-dsa 6144).
 constexpr int kMaxEmbd = 8192;
@@ -375,7 +376,7 @@ struct MoeRequest {
     int win;                     // ... and the answer slot they go to: a verify window's token (0: the lone answer)
     int win_n;                   // a batched verify window's tokens (0: not one): their CPU lanes may run at once
     int win_rows;                // ... a batched rows step's group instead (MAYA_GLM_GROUP_EXPERTS): win the row,
-    int pad_;                    //     win_n the rows; their CPU lanes merged on this part's own pool
+    unsigned int resident_copy_mask;  // in this mode pf_ptr holds the fetch destinations, not a prefetch
     float x[kMaxEmbd];           // the FFN input, written only when cpu_mask != 0
 };
 /// A ring sized from the model (fast_setup on HIP): each entry MoeRequest's fields + n_embd floats of x (rounded up to
@@ -481,6 +482,7 @@ void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s);

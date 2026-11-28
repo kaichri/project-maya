@@ -487,6 +487,9 @@ struct Glm5Model::FastState {
     cudaStream_t pfce_stream = nullptr;
     unsigned int* pf_flag_d = nullptr;
     unsigned int* pfce_seq_h = nullptr;   // [kRingSize] pinned: the value each route's flag copy writes
+    cudaStream_t resident_copy_stream = nullptr;
+    unsigned long long* resident_copy_done = nullptr;
+    unsigned long long* resident_copy_ticket = nullptr;
     std::atomic<uint64_t> pfce_copies{0}, pfce_lost{0};
     void* arena = nullptr;
     size_t arena_bytes = 0;
@@ -1083,6 +1086,7 @@ struct Glm5Model::FastState {
         if (helper_failed.load(std::memory_order_acquire)) { err = helper_error; return false; }
         const int e = route_error_h ? *route_error_h : 0;
         if (e == 0) return true;
+        if (e == -1) { err = "glm fast: resident copy-engine completion timed out"; return false; }
         const char* kind = (e % 4 == 1) ? "decode" : (e % 4 == 2) ? "predicted" : "lookahead";
         err = "glm router: layer " + std::to_string(e / 4) + " " + kind + " invalid expert ID or non-finite score";
         return false;
