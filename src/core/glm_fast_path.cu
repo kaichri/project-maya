@@ -7420,11 +7420,28 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     // fetch as one launch (gf::moe_wait_fetch): a batched step makes these launches once a row and layer, mostly empty
     const bool skip_empty = rows && glmfast::skip_empty_on();
     const bool empty = F->all_resident || (skip_empty && F->layer_resident(il));
+    static const bool overlap_enabled = [] {
+        const char* value = getenv("MAYA_GLM_OVERLAP_GATE");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    const bool overlap = overlap_enabled && md.resident_copy_done != nullptr && !Ly.exl3 && !empty;
+    bool sh_apart = false;
     if (!empty && skip_empty) {
         gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
     } else if (!empty) {
         gf::moe_wait(md, g.n_embd, s);
         if (F->prof_on) F->mark("moe_wait");
+        if (overlap) {
+            if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
+                err = "glm fast: resident shared expert down";
+                return false;
+            }
+            md.gate_phase = 1;
+            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
+                            sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+            if (F->prof_on) F->mark("moe_gate_resident");
+            md.gate_phase = 2;
+        }
         static const bool grouped_fetch = [] {
             const char* value = getenv("MAYA_GLM_GROUPED_FETCH");
             return value != nullptr && std::atoi(value) != 0;
@@ -7470,13 +7487,12 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
         if (F->prof_on) F->mark("moe_down");
     } else {
     // (the shared expert's down rides the gate/up launch: sh_out)
-    bool sh_apart = false;   // glm-dsa B2.4 / B10.7: a shared down the fused dot cannot serve runs on its own into sh_out
-    if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
+    if (!overlap && !glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
         err = "glm fast: shared expert down";
         return false;
     }
     gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
-                    sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+                    overlap || sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
     if (F->prof_on) F->mark("moe_gate_up");
     gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
                  Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);

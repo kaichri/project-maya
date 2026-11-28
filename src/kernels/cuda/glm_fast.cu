@@ -4913,6 +4913,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
         }
         return;
     }
+    if (d.gate_phase != 0 && (d.fetch_src[ei] != 0ull) != (d.gate_phase == 2)) return;
     const unsigned long long ptr = d.plan_ptr[ei];
     if (ptr == 0ull) return;
     __shared__ float sg[GU_ROWS], su[GU_ROWS];
