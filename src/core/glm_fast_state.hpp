@@ -1033,6 +1033,7 @@ struct Glm5Model::FastState {
     double ms = 0;
     bool timing = false;
     bool ram_resident = false;   // MAYA_GLM_RAM_RESIDENT=1 / --glm-ram-resident: the RAM tier holds EVERY expert
+    bool ram_mirror = false;     // The pinned RAM copy survives VRAM admission and eviction.
                                  // VRAM does not, nothing ever drops to disk; the start fails if the tier is small
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)

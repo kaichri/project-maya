@@ -1920,7 +1920,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         F->left.assign((size_t) NL * g.n_expert, 0);
         std::vector<size_t> cls_stride;
         std::vector<double> cls_weight;
-        std::vector<int64_t> cls_required;
+        std::vector<int64_t> cls_required, cls_experts;
         for (int il = l0_; il < lt_; ++il) {
             if (!F->L[(size_t) il].moe) continue;
             const size_t st = (F->L[(size_t) il].blob + 4095u) & ~(size_t) 4095u;
@@ -1932,6 +1932,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 cls_stride.push_back(st);
                 cls_weight.push_back(0.0);
                 cls_required.push_back(0);
+                cls_experts.push_back(0);
             }
             F->layer_rc[(size_t) il] = c;
             // (the experts its main slots cannot hold: the pool's lendable tail counts as not held - a prompt
@@ -1943,6 +1944,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             const int held = glmfast::warm_pool_slots(F->unified_memory, F->lp[(size_t) il].n_main,
                                                        g.n_expert, gf::kSpares);
             cls_required[(size_t) c] += std::max<int64_t>(0, (int64_t) g.n_expert - held);
+            cls_experts[(size_t) c] += g.n_expert;
         }
         double wsum = 0;
         for (double w : cls_weight) wsum += w;
@@ -1953,6 +1955,18 @@ bool Glm5Model::fast_setup(std::string& err) {
         const char* balanced_env = getenv("MAYA_GLM_RAM_BALANCED");
         const bool balanced_ram = glmfast::balanced_resident_ram(balanced_env && std::atoi(balanced_env) != 0,
                                                                   F->ram_resident, staging_only);
+        const char* mirror = getenv("MAYA_GLM_RAM_MIRROR");
+        F->ram_mirror = mirror != nullptr && std::atoi(mirror) != 0;
+        if (F->ram_mirror) {
+            const char* warm = getenv("MAYA_GLM_WARM");
+            if (!balanced_ram || n_parts_ != 1 || g.arch != GlmArch::Glm5Next || exl3_ ||
+                F->max_pf != 0 || F->n_ahead != 0 || getenv("MAYA_GLM_EXPERT_HELPER") ||
+                (warm && std::atoi(warm) == 0)) {
+                err = "glm fast: RAM mirror requires warm native single-GPU Flash with balanced RAM and no lookahead, prefetch or helper";
+                return false;
+            }
+            cls_required = cls_experts;
+        }
         if (balanced_ram && n_parts_ != 1) {
             err = "glm fast: MAYA_GLM_RAM_BALANCED currently requires one GPU";
             return false;
@@ -2066,6 +2080,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             // for a class of one layer (the NextN block), which then never allocated and stopped the start ("did not
             // allocate")
             cls_cap[c] = std::max<int64_t>(1, (int64_t) (cls_weight[c] / (double) cls_stride[c])) + 16;
+            if (F->ram_mirror) cls_cap[c] = cls_required[c];
             cls_n[c] = std::min<int64_t>(n, cls_cap[c]);
         }
         if (balanced_ram) {
@@ -2437,7 +2452,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 total += g.n_expert;
                 for (int e = 0; e < g.n_expert; ++e) {
                     const size_t key = (size_t) il * g.n_expert + e;
-                    uncovered += F->slot_of[key] < 0 && F->ram_of[key] < 0;
+                    uncovered += F->ram_of[key] < 0 && (F->ram_mirror || F->slot_of[key] < 0);
                 }
             }
             if (uncovered > 0) {
@@ -2445,8 +2460,8 @@ bool Glm5Model::fast_setup(std::string& err) {
                       " experts fit neither tier after the warm - raise MAYA_GLM_RAM_GB or lower --max-context";
                 return false;
             }
-            std::fprintf(stderr, "glm fast: CUDA%d RAM-resident verified: all %d experts are in VRAM or pinned RAM\n",
-                         dev_, total);
+            std::fprintf(stderr, "glm fast: CUDA%d RAM-resident verified: all %d experts are %s\n",
+                         dev_, total, F->ram_mirror ? "mirrored in pinned RAM" : "in VRAM or pinned RAM");
         }
         F->lane_pending = true;
         // (a layer split checks its helpers once every part's is open: load_pack_split)
@@ -4960,9 +4975,9 @@ bool Glm5Model::fast_warm(std::string& err) {
             P.st[(size_t) j] = FastState::kResident;
             F->slot_of[(size_t) key] = j;
             th[(size_t) key] = (unsigned long long) P.slot_ptr(j);
-            jobs.push_back(Job{il, e, P.slot_ptr(j), true});
+            if (!F->ram_mirror) jobs.push_back(Job{il, e, P.slot_ptr(j), true});
         }
-        next[(size_t) il] = nv;
+        next[(size_t) il] = F->ram_mirror ? 0 : nv;
         // tensor parallel (this version): every member holds all its slices in VRAM - no RAM tier, no disk reads
         if (tp_on() && nv < g.n_expert) {
             err = "glm tp: CUDA" + std::to_string(dev_) + " holds " + std::to_string(nv) + " of layer " +
@@ -5075,6 +5090,12 @@ bool Glm5Model::fast_warm(std::string& err) {
             if (tp_on()) glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
             if (J.vram)
                 cudaMemcpyAsync(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy);
+            else if (F->ram_mirror) {
+                const auto destination = th[(size_t) J.il * g.n_expert + J.e];
+                if (destination && !glmfast::cuda_ok(cudaMemcpyAsync(reinterpret_cast<void*>(destination), J.dst,
+                        F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy), "warm RAM mirror upload", err))
+                    return false;
+            }
             done_bytes += F->L[(size_t) J.il].blob;
         }
         cudaStreamSynchronize(F->copy);
@@ -5906,7 +5927,8 @@ void Glm5Model::fast_service() {
                     }
                     // exclusive tiers: its RAM copy is released at the next boundary (the fetch reads it now)
                     const int rs = F->ram_of[(size_t) key];
-                    if (rs >= 0 && R.st[(size_t) rs] == FastState::kRHold) R.st[(size_t) rs] = FastState::kRRelease;
+                    if (!F->ram_mirror && rs >= 0 && R.st[(size_t) rs] == FastState::kRHold)
+                        R.st[(size_t) rs] = FastState::kRRelease;
                 } else if (((fetch | miss) >> i) & 1u) {
                     F->scratch_uses.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -6587,7 +6609,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
             } else if (R.st[(size_t) s] == FastState::kRNew) {
                 R.st[(size_t) s] = FastState::kRHold;
                 upd(F->rtab_key(R.key[(size_t) s]), (unsigned long long) (R.slot((size_t) s)));
-            } else if (R.st[(size_t) s] == FastState::kRHold && tier_gc) {
+            } else if (R.st[(size_t) s] == FastState::kRHold && tier_gc && !F->ram_mirror) {
                 // exclusive tiers, kept (MAYA_GLM_TIER_GC=0: not): a held copy the tables lost (a route promoted or re-read the expert while its
                 // demotion was still landing, which then held a second copy nothing points at) or of an expert VRAM
                 // holds is freed; one that is the expert's only copy is adopted back.  Such copies piled up to ~12%
@@ -6699,6 +6721,16 @@ bool Glm5Model::fast_boundary(std::string& err) {
             }
             if (v < 0) break;
             const int vkey = il * g.n_expert + P.key[(size_t) v];
+            if (F->ram_mirror) {
+                upd(F->tab_key(vkey), 0ull);
+                F->slot_of[(size_t) vkey] = -1;
+                P.key[(size_t) v] = -1;
+                P.st[(size_t) v] = FastState::kSpare;
+                P.spare[j] = v;
+                ++P.evictions;
+                upd(F->spare_key(il, j), (unsigned long long) P.slot_ptr(v));
+                continue;
+            }
             // demote it into the RAM tier: a free slot, else the RAM tier's victim (if colder than it)
             int rs = -1;
             uint32_t rc_min = UINT32_MAX;
@@ -6810,6 +6842,18 @@ bool Glm5Model::fast_boundary(std::string& err) {
             }
             auto& P = F->lp[(size_t) m.il];
             auto& R = F->rc[(size_t) m.rclass];
+            const auto finish_ram_promotion = [&] {
+                if (F->ram_mirror) {
+                    R.st[(size_t) m.rslot] = FastState::kRHold;
+                    return;
+                }
+                if (R.st[(size_t) m.rslot] == FastState::kRPin) {
+                    R.st[(size_t) m.rslot] = FastState::kRFree;
+                    R.key[(size_t) m.rslot] = -1;
+                }
+                if (F->ram_of[(size_t) m.key] == m.rslot) F->ram_of[(size_t) m.key] = -1;
+                upd(F->rtab_key((size_t) m.key), 0ull);
+            };
             if (m.up && F->slot_of[(size_t) m.key] >= 0 && F->slot_of[(size_t) m.key] != m.vslot) {
                 // a route fetched the expert from its RAM slot and kept it in a spare while this copy was on its way:
                 // that slot is the resident one (the device's table says so) and this one is free again.  Taking this
@@ -6820,24 +6864,14 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     P.st[(size_t) m.vslot] = FastState::kFree;
                     P.key[(size_t) m.vslot] = -1;
                 }
-                if (R.st[(size_t) m.rslot] == FastState::kRPin) {
-                    R.st[(size_t) m.rslot] = FastState::kRFree;
-                    R.key[(size_t) m.rslot] = -1;
-                }
-                if (F->ram_of[(size_t) m.key] == m.rslot) F->ram_of[(size_t) m.key] = -1;
-                upd(F->rtab_key((size_t) m.key), 0ull);
+                finish_ram_promotion();
             } else if (m.up) {
                 P.st[(size_t) m.vslot] = FastState::kResident;
                 P.key[(size_t) m.vslot] = m.key % NE;
                 P.tick[(size_t) m.vslot] = F->clock;
                 F->slot_of[(size_t) m.key] = m.vslot;
                 upd(F->tab_key((size_t) m.key), (unsigned long long) P.slot_ptr(m.vslot));
-                if (R.st[(size_t) m.rslot] == FastState::kRPin) {
-                    R.st[(size_t) m.rslot] = FastState::kRFree;
-                    R.key[(size_t) m.rslot] = -1;
-                }
-                if (F->ram_of[(size_t) m.key] == m.rslot) F->ram_of[(size_t) m.key] = -1;
-                upd(F->rtab_key((size_t) m.key), 0ull);
+                finish_ram_promotion();
                 ++F->bg_up;
             } else {
                 upd(F->tab_key((size_t) m.key), 0ull);
@@ -6962,7 +6996,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     }
                     F->bg.push_back(FastState::BgMove{c.il, c.free_slot, c.il * NE + c.e, rc, c.rs, true, ev, F->bnd_seq});
                     ++filled;
-                } else if (lane_all && c.cold_slot >= 0 && glmheat::swap_ok(heat, c.hot, c.cold, bg_ratio, c.il)) {   // glm-dsa B15.8 (off: Maya's rule)
+                } else if (!F->ram_mirror && lane_all && c.cold_slot >= 0 && glmheat::swap_ok(heat, c.hot, c.cold, bg_ratio, c.il)) {   // glm-dsa B15.8 (off: Maya's rule)
                     int rs = -1;
                     for (int s2 = 0; s2 < R.n && rs < 0; ++s2)
                         if (R.st[(size_t) s2] == FastState::kRFree) rs = s2;
