@@ -490,6 +490,7 @@ struct Glm5Model::FastState {
     cudaStream_t resident_copy_stream = nullptr;
     unsigned long long* resident_copy_done = nullptr;
     unsigned long long* resident_copy_ticket = nullptr;
+    bool resident_copy_batch = false;
     std::atomic<uint64_t> pfce_copies{0}, pfce_lost{0};
     void* arena = nullptr;
     size_t arena_bytes = 0;

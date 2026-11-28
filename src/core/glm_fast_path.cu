@@ -896,7 +896,11 @@ bool Glm5Model::fast_setup(std::string& err) {
                                            cudaHostAllocPortable), "resident copy ticket", err) ||
             !glmfast::cuda_ok(cudaMemset(F->resident_copy_done, 0, sizeof(*F->resident_copy_done)), "initialize resident copy flag", err))
             return false;
-        std::fprintf(stderr, "glm fast: CUDA%d resident expert copy-engine prototype enabled\n", dev_);
+#if CUDART_VERSION >= 13000
+        F->resident_copy_batch = std::atoi(resident_ce) == 2;
+#endif
+        std::fprintf(stderr, "glm fast: CUDA%d resident expert copy-engine prototype enabled (%s)\n", dev_,
+                     F->resident_copy_batch ? "batch" : "one submission per expert");
     }
 #endif
     if (const char* rs = getenv("MAYA_GLM_RAM_SLACK")) F->ram_slack = std::max(0, std::atoi(rs));
@@ -5724,17 +5728,36 @@ void Glm5Model::fast_service() {
             const auto& ram = F->rc[(size_t) F->layer_rc[(size_t) layer]];
             const size_t bytes = F->L[(size_t) layer].blob;
             bool copied = true;
+            void* destinations[8];
+            const void* sources[8];
+            size_t lengths[8];
+            size_t count = 0;
             for (int i = 0; i < g_.n_exp_used; ++i) {
                 if ((rq->resident_copy_mask & (1u << i)) == 0) continue;
                 const int slot = F->ram_of[(size_t) layer * g_.n_expert + rq->ids[i]];
-                if (slot < 0 || rq->pf_ptr[i] == 0 ||
-                    cudaMemcpyAsync(reinterpret_cast<void*>(rq->pf_ptr[i]), ram.slot((size_t) slot), bytes,
-                                    cudaMemcpyHostToDevice, F->resident_copy_stream) != cudaSuccess) {
+                if (slot < 0 || rq->pf_ptr[i] == 0) {
                     copied = false;
-                    (void) cudaGetLastError();
                     break;
                 }
+                destinations[count] = reinterpret_cast<void*>(rq->pf_ptr[i]);
+                sources[count] = ram.slot((size_t) slot);
+                lengths[count++] = bytes;
             }
+            if (copied) {
+#if !defined(MAYA_USE_HIP) && CUDART_VERSION >= 13000
+                if (F->resident_copy_batch && count > 1) {
+                    cudaMemcpyAttributes attributes{};
+                    attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                    size_t attributes_index = 0;
+                    copied = cudaMemcpyBatchAsync(destinations, sources, lengths, count, &attributes,
+                                                  &attributes_index, 1, F->resident_copy_stream) == cudaSuccess;
+                } else
+#endif
+                for (size_t i = 0; i < count && copied; ++i)
+                    copied = cudaMemcpyAsync(destinations[i], sources[i], lengths[i], cudaMemcpyHostToDevice,
+                                             F->resident_copy_stream) == cudaSuccess;
+            }
+            if (!copied) (void) cudaGetLastError();
             // The fallback can start only after every queued DMA is finished. The ticket is ordered after all
             // copies even on error; the graph will reject a request if the completion word never arrives.
             auto* ticket = F->resident_copy_ticket + (sq % gf::kRingSize);
