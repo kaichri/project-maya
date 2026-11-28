@@ -4395,6 +4395,10 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                     }
                     if (src != 0ull) fetch |= 1u << i;
                     else mask |= 1u << i;   // only on disk: the host provides the source
+                    if (a.d.direct_ram_weights && src != 0ull && s_pp[i] == 0ull) {
+                        ptr = src;    // The RAM slot is still held until the token boundary.
+                        src = 0ull;   // No separate staging copy for a scratch miss.
+                    }
                 }
             }
             s_plan[i] = ptr;   // (out to the device's plan below, a thread an entry)

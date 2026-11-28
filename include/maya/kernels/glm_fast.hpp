@@ -300,6 +300,7 @@ struct MoeDev {
     int* plan_id = nullptr;                    // [8]
     unsigned long long* fetch_src = nullptr;   // [8] host-mapped source (0 = nothing to fetch for entry i)
     int gate_phase = 0;    // 0: all experts; 1: resident only; 2: fetched only
+    bool direct_ram_weights = false;   // Scratch misses read mapped weights in the dot kernels.
     unsigned long long* pf_src = nullptr;      // [8] the NEXT layer's predicted experts being prefetched: source,
     unsigned long long* pf_dst = nullptr;      // [8] ... their (claimed spare) slot,
     int* pf_n = nullptr;                       // ... and how many (the side-stream fetch kernel reads these)

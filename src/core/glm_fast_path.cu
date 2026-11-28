@@ -7418,6 +7418,15 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     md.pf_dst = F->pf_buf[il & 1] + 8;
     md.pf_n = F->pf_n_buf[il & 1];
     md.resident_copy_done = rows || mtp_dec_ || dflash_on_ ? nullptr : F->resident_copy_done;
+#if !defined(MAYA_USE_HIP)
+    static const bool direct_ram = [] {
+        const char* value = getenv("MAYA_GLM_DIRECT_RAM_WEIGHTS");
+        return value != nullptr && std::atoi(value) != 0;
+    }();
+    md.direct_ram_weights = direct_ram && F->ram_resident && !rows && !Ly.exl3 && !mtp_dec_ && !dflash_on_ &&
+                            g.arch == GlmArch::Glm5Next && F->max_pf == 0 && F->n_ahead == 0 &&
+                            n_parts_ == 1 && F->helper.device() < 0 && !md.resident_copy_done;
+#endif
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
     fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane);
