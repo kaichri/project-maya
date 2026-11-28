@@ -35,6 +35,9 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <emmintrin.h>
+#endif
 
 namespace maya::core {
 namespace glmfast {
@@ -139,6 +142,8 @@ inline void argmax_nonfinite_note(int dev, const char* who) {
 inline void cpu_relax() {
 #if defined(__x86_64__) && !defined(_WIN32)
     asm volatile("pause" ::: "memory");
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
 #endif
 }
 
@@ -1035,6 +1040,17 @@ struct Glm5Model::FastState {
     bool ram_resident = false;   // MAYA_GLM_RAM_RESIDENT=1 / --glm-ram-resident: the RAM tier holds EVERY expert
     bool ram_mirror = false;     // The pinned RAM copy survives VRAM admission and eviction.
                                  // VRAM does not, nothing ever drops to disk; the start fails if the tier is small
+    bool soft_spare = false;     // MAYA_GLM_SOFT_SPARE=1: 100% live VRAM slots + in-place soft-victim swap on GPU
+    bool dual_ema = false;       // MAYA_GLM_DUAL_EMA=1: host Dual-EMA heat admission/eviction
+    bool ema_rank_w = true;      // MAYA_GLM_EMA_RANK_W (default 1): router-rank weighted EMA updates
+    float ema_g_fast = 0.80f;    // fast decay factor per token
+    float ema_g_slow = 0.98f;    // slow decay factor per token
+    float ema_w_fast = 0.70f;    // fast component weight
+    std::vector<float> ema_fast, ema_slow;   // [n_keys]
+    std::vector<uint8_t> ema_routed;         // [n_layers] routed since last boundary
+    unsigned int* dheat_h = nullptr;         // pinned [n_keys] quantized Dual-EMA heat
+    gf::SoftVictim* soft_vic_h = nullptr;    // pinned [n_layers * kSoftVictims]
+    gf::SoftVictim* soft_vic_d = nullptr;    // device [n_layers * kSoftVictims]
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)

@@ -289,6 +289,14 @@ void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq,
 // array (tab at [0, N), rtab at [N, 2N), spares at [2N, 2N + n_layers * kSpares)) so a single update
 // kernel applies the host's between-token edits.
 constexpr int kSpares = 3;
+constexpr int kSoftVictims = 4;
+/// A soft-spare candidate: stays live and hittable in `tab` until moe_route_kernel overwrites it in place.
+/// exp_id < 0 means a kFree slot (no eviction needed, score == 0).
+struct SoftVictim {
+    unsigned long long ptr;
+    int exp_id;
+    unsigned int score;
+};
 /// The per-device routing state (device memory unless noted).
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
@@ -301,6 +309,9 @@ struct MoeDev {
     unsigned long long* fetch_src = nullptr;   // [8] host-mapped source (0 = nothing to fetch for entry i)
     int gate_phase = 0;    // 0: all experts; 1: resident only; 2: fetched only
     bool direct_ram_weights = false;   // Scratch misses read mapped weights in the dot kernels.
+    SoftVictim* soft_vic = nullptr;    // [n_layers * kSoftVictims] live soft-victim slots (nullptr: hard spares)
+    bool dual_ema = false;             // dcnt[] holds host-uploaded quantized Dual-EMA heat (scale 1024)
+    bool ema_rank_w = true;            // weight EMA increment by router rank 0..7
     unsigned long long* pf_src = nullptr;      // [8] the NEXT layer's predicted experts being prefetched: source,
     unsigned long long* pf_dst = nullptr;      // [8] ... their (claimed spare) slot,
     int* pf_n = nullptr;                       // ... and how many (the side-stream fetch kernel reads these)

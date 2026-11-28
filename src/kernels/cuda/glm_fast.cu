@@ -4055,14 +4055,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         bad = a.fast && a.d.route_err_d != nullptr ? (*a.d.route_err_d != 0 ? 1 : 0)
                                                    : (a.d.route_error != nullptr && *a.d.route_error != 0 ? 1 : 0);
     // ROUTE_FAST: the FFN input out to the request's slot now (this route's slot: seq is this kernel's to advance),
-    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert
-    if (a.fast) {
+    // its PCIe writes beside the selection instead of after the plan - skip when CPU lane is disabled
+    if (a.fast && a.cpu_plan != 0ull) {
         MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
     }
     __syncthreads();
     // the CPU lane's frequency counts age: every 4096 routes all of them halve (the whole block, before any use)
-    if (a.cpu_plan != 0ull && a.d.dcnt != nullptr && ((*a.d.seq + 1) & 4095u) == 0u)
+    if (!a.d.dual_ema && a.cpu_plan != 0ull && a.d.dcnt != nullptr && ((*a.d.seq + 1) & 4095u) == 0u)
         for (int i = tid; i < a.d.n_keys; i += ROUTE_THREADS) a.d.dcnt[i] >>= 1;
     for (int e = tid; e < E; e += ROUTE_THREADS) {
         const float p = 1.0f / (1.0f + expf(-a.logits[e]));
@@ -4203,8 +4203,15 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     __shared__ unsigned int s_cnt[8];
     __shared__ unsigned long long s_plan[8], s_fsrc[8];
     const bool lane_plan = a.cpu_plan != 0ull && skip_from > 0;
-    if (tid < a.k && tid < 8)
-        s_cnt[tid] = lane_plan && a.d.dcnt != nullptr ? ++a.d.dcnt[(size_t) a.layer * E + s_ids[tid]] : 0u;
+    if (tid < a.k && tid < 8) {
+        const size_t key = (size_t) a.layer * E + s_ids[tid];
+        if (a.d.dual_ema && a.d.dcnt != nullptr) {
+            const unsigned int add = a.d.ema_rank_w ? (unsigned int) (1382 - 102 * tid) : 1024u;
+            s_cnt[tid] = a.d.dcnt[key] + add;
+        } else {
+            s_cnt[tid] = lane_plan && a.d.dcnt != nullptr ? ++a.d.dcnt[key] : 0u;
+        }
+    }
     // ROUTE_FAST: what thread 0's plan reads from global memory, loaded at once - the route experts' counts (after the
     // increments above: a route's keys are distinct) and helper flags, this layer's spares, and the next layer's
     // spares and the predicted experts' entries.  The plan keeps its own copies of the spares it takes and writes
@@ -4212,14 +4219,17 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     __shared__ unsigned int s_rc[8];
     __shared__ uint8_t s_ho[8], s_pho[8];
     __shared__ unsigned long long s_sp[kSpares], s_sp1[kSpares], s_ptab[8], s_prtab[8];
+    __shared__ SoftVictim s_sv[kSoftVictims];
     if (a.fast) {
         const size_t lk = (size_t) a.layer * E;
         if (tid < a.k && tid < 8) {
             const size_t key = lk + s_ids[tid];
-            s_rc[tid] = a.d.dcnt == nullptr ? 0u : lane_plan ? s_cnt[tid] : a.d.dcnt[key];
+            s_rc[tid] = a.d.dcnt == nullptr ? 0u : (a.d.dual_ema || lane_plan) ? s_cnt[tid] : a.d.dcnt[key];
             s_ho[tid] = a.d.helper_owned ? a.d.helper_owned[key] : (uint8_t) 0;
         } else if (tid >= 32 && tid < 32 + kSpares) {
             s_sp[tid - 32] = a.d.tab[2 * (size_t) a.d.n_keys + (size_t) a.layer * kSpares + (tid - 32)];
+        } else if (tid >= 48 && tid < 48 + kSoftVictims && a.d.soft_vic != nullptr) {
+            s_sv[tid - 48] = a.d.soft_vic[(size_t) a.layer * kSoftVictims + (tid - 48)];
         } else if (tid >= 64 && tid < 64 + kSpares && a.pred_logits != nullptr) {
             s_sp1[tid - 64] = a.d.tab[2 * (size_t) a.d.n_keys + (size_t) (a.layer + 1) * kSpares + (tid - 64)];
         } else if (tid >= 96 && tid < 96 + a.k && tid < 104 && a.pred_logits != nullptr) {
@@ -4231,6 +4241,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 s_pho[i] = a.d.helper_owned ? a.d.helper_owned[key] : (uint8_t) 0;
             }
         }
+    } else if (tid < kSoftVictims && a.d.soft_vic != nullptr) {
+        s_sv[tid] = a.d.soft_vic[(size_t) a.layer * kSoftVictims + tid];
     }
     __syncthreads();
     ROUTE_MARK(3);   // the route counts
@@ -4324,6 +4336,10 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             }
         }
         pt[1] = clock64();   // the CPU lane's picks
+        // Soft-spare mode: pre-collect GPU misses so we can assign hottest misses to coldest non-active live slots.
+        int gm_idx[8];
+        unsigned int gm_sc[8];
+        int n_gm = 0;
         for (int i = 0; i < a.k; ++i) {
             const bool dropped = (drop >> i) & 1u;
             const float w = dropped ? 0.0f : (float) ((double) s_p[s_ids[i]] * inv * a.w_scale);
@@ -4352,6 +4368,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                     // on disk only and ranked low: left out like a draft's miss (the expert kernels skip a null
                     // plan entry) - this token goes without it instead of waiting on a disk read
                     skip |= 1u << i;
+                } else if (a.d.soft_vic != nullptr && a.scr_used == nullptr && src != 0ull) {
+                    // Defer slot selection to the hottest-first soft-victim pass right below.
+                    const unsigned int rc = a.fast ? s_rc[i]
+                                                   : (a.d.dual_ema && a.d.dcnt != nullptr ? s_cnt[i]
+                                                      : a.d.dcnt != nullptr ? a.d.dcnt[key] : 0u);
+                    gm_idx[n_gm] = i;
+                    gm_sc[n_gm++] = rc;
+                    fetch |= 1u << i;
                 } else {
                     // not in VRAM: land it in a spare slot of this layer (it becomes resident: the table says so
                     // from here on) or, with none left, in this entry's scratch slot.  promote_min > 1: keep it
@@ -4403,6 +4427,56 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             }
             s_plan[i] = ptr;   // (out to the device's plan below, a thread an entry)
             s_fsrc[i] = src;
+        }
+        if (n_gm > 0) {
+            // Sort GPU misses descending by score (ties keep lower route rank i)
+            for (int p = 1; p < n_gm; ++p) {
+                const int ki = gm_idx[p];
+                const unsigned int ks = gm_sc[p];
+                int q = p - 1;
+                while (q >= 0 && (gm_sc[q] < ks || (gm_sc[q] == ks && gm_idx[q] > ki))) {
+                    gm_idx[q + 1] = gm_idx[q];
+                    gm_sc[q + 1] = gm_sc[q];
+                    --q;
+                }
+                gm_idx[q + 1] = ki;
+                gm_sc[q + 1] = ks;
+            }
+            bool sv_used[kSoftVictims] = {};
+            for (int m = 0; m < n_gm; ++m) {
+                const int i = gm_idx[m];
+                const unsigned int sc = gm_sc[m];
+                int pick = -1;
+                for (int j = 0; j < kSoftVictims; ++j) {
+                    if (sv_used[j] || s_sv[j].ptr == 0ull) continue;
+                    bool active = false;
+                    if (s_sv[j].exp_id >= 0) {
+                        for (int r = 0; r < a.k; ++r) active |= (s_ids[r] == s_sv[j].exp_id);
+                    }
+                    if (active) continue;
+                    const bool ok = s_sv[j].exp_id < 0
+                                        ? true
+                                        : (a.d.dual_ema ? (sc > s_sv[j].score)
+                                                        : (a.promote_min <= 1 || sc >= (unsigned int) a.promote_min));
+                    if (ok) {
+                        pick = j;
+                        break;
+                    }
+                }
+                unsigned long long ptr;
+                if (pick >= 0) {
+                    sv_used[pick] = true;
+                    ptr = s_sv[pick].ptr;
+                    if (s_sv[pick].exp_id >= 0)
+                        a.d.tab[(size_t) a.layer * E + (size_t) s_sv[pick].exp_id] = 0ull;
+                    a.d.tab[(size_t) a.layer * E + (size_t) s_ids[i]] = ptr;
+                    promo |= 1u << i;
+                    s_pp[i] = ptr;
+                } else {
+                    ptr = a.d.scratch[i];
+                }
+                s_plan[i] = ptr;
+            }
         }
         s_mask = mask;
         s_fetch = fetch;
@@ -7225,7 +7299,12 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         if (sms <= 0) sms = 80;
     }
-    moe_fetch_kernel<<<sms, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
+    static const int blocks_env = [] {
+        const char* v = getenv("MAYA_GLM_FETCH_BLOCKS");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    const int blocks = blocks_env > 0 ? std::min(blocks_env, sms) : sms;
+    moe_fetch_kernel<<<blocks, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch");
 }
 

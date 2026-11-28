@@ -1701,7 +1701,50 @@ bool Glm5Model::fast_setup(std::string& err) {
         // When the APU can hold every expert, keep exactly that many slots in each
         // layer rather than spending the capped budget on uneven partitions/spares
         // (a complete pool likewise: every layer already holds all of its experts).
-        if (getenv("MAYA_GLM_UNIFORM_SLOTS") == nullptr && !(F->unified_memory && per == g.n_expert) &&
+        const char* quota_file = getenv("MAYA_GLM_QUOTA_FILE");
+        if (quota_file != nullptr && quota_file[0] != '\0' && !(F->unified_memory && per == g.n_expert) &&
+            !F->complete && !no_pool) {
+            std::ifstream qf(quota_file);
+            std::vector<double> qw((size_t) NL, 0.0);
+            double qsum = 0.0;
+            int ql = -1;
+            double qv = 0.0;
+            while (qf >> ql >> qv) {
+                if (ql >= l0_ && ql < lt_ && F->L[(size_t) ql].moe && qv > 0.0) {
+                    qw[(size_t) ql] = qv;
+                    qsum += qv;
+                }
+            }
+            if (qsum > 0.0) {
+                const int cap = g.n_expert;
+                const int need = g.n_exp_used + gf::kSpares + k_extra;
+                const int fl = std::min(cap, std::max(need, 16));
+                size_t used = 0;
+                for (int il = l0_; il < lt_; ++il) {
+                    if (!F->L[(size_t) il].moe) continue;
+                    nsl[(size_t) il] = fl;
+                    used += (size_t) fl * slot_stride(il);
+                }
+                // Allocate remaining budget in proportion to qw[il] (highest deficit ratio first)
+                for (;;) {
+                    int best = -1;
+                    double best_score = -1.0;
+                    for (int il = l0_; il < lt_; ++il) {
+                        if (!F->L[(size_t) il].moe || nsl[(size_t) il] >= cap) continue;
+                        if (used + slot_stride(il) > avail) continue;
+                        const double sc = qw[(size_t) il] / (double) std::max(1, nsl[(size_t) il]);
+                        if (sc > best_score) {
+                            best_score = sc;
+                            best = il;
+                        }
+                    }
+                    if (best < 0) break;
+                    ++nsl[(size_t) best];
+                    used += slot_stride(best);
+                }
+                std::fprintf(stderr, "glm fast: CUDA%d loaded per-layer quota weights from %s\n", dev_, quota_file);
+            }
+        } else if (getenv("MAYA_GLM_UNIFORM_SLOTS") == nullptr && !(F->unified_memory && per == g.n_expert) &&
             !F->complete && !no_pool) {
             std::vector<std::vector<double>> share((size_t) NL);
             // a profile's ranking as shares: each layer's experts in profile order, valued 1 / (1 + their rank in
@@ -1966,6 +2009,44 @@ bool Glm5Model::fast_setup(std::string& err) {
                 return false;
             }
             cls_required = cls_experts;
+            const char* ss_env = getenv("MAYA_GLM_SOFT_SPARE");
+            F->soft_spare = ss_env != nullptr && std::atoi(ss_env) != 0;
+            const char* ema_env = getenv("MAYA_GLM_DUAL_EMA");
+            F->dual_ema = ema_env != nullptr && std::atoi(ema_env) != 0;
+            if (const char* v = getenv("MAYA_GLM_EMA_GFAST")) F->ema_g_fast = std::max(0.01f, std::min(0.9999f, (float) std::atof(v)));
+            if (const char* v = getenv("MAYA_GLM_EMA_GSLOW")) F->ema_g_slow = std::max(0.01f, std::min(0.9999f, (float) std::atof(v)));
+            if (const char* v = getenv("MAYA_GLM_EMA_WFAST")) F->ema_w_fast = std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
+            if (const char* v = getenv("MAYA_GLM_EMA_RANK_W")) F->ema_rank_w = std::atoi(v) != 0;
+            if (F->dual_ema) {
+                F->ema_fast.assign((size_t) F->n_keys, 0.0f);
+                F->ema_slow.assign((size_t) F->n_keys, 0.0f);
+                F->ema_routed.assign((size_t) NL, 0);
+                if (cudaHostAlloc((void**) &F->dheat_h, (size_t) F->n_keys * sizeof(unsigned int), cudaHostAllocDefault) != cudaSuccess ||
+                    cudaMalloc((void**) &F->dcnt_d, (size_t) F->n_keys * sizeof(unsigned int)) != cudaSuccess) {
+                    err = "glm fast: Dual-EMA heat buffers did not allocate";
+                    return false;
+                }
+                std::memset(F->dheat_h, 0, (size_t) F->n_keys * sizeof(unsigned int));
+                cudaMemset(F->dcnt_d, 0, (size_t) F->n_keys * sizeof(unsigned int));
+                F->md.dcnt = F->dcnt_d;
+                F->md.dual_ema = true;
+                F->md.ema_rank_w = F->ema_rank_w;
+                std::fprintf(stderr, "glm fast: CUDA%d Dual-EMA cache enabled (gf=%.3f, gs=%.3f, wf=%.2f, rank_w=%d)\n",
+                             dev_, F->ema_g_fast, F->ema_g_slow, F->ema_w_fast, (int) F->ema_rank_w);
+            }
+            if (F->soft_spare) {
+                const size_t sv_bytes = (size_t) NL * gf::kSoftVictims * sizeof(gf::SoftVictim);
+                if (cudaHostAlloc((void**) &F->soft_vic_h, sv_bytes, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaMalloc((void**) &F->soft_vic_d, sv_bytes) != cudaSuccess) {
+                    err = "glm fast: soft-spare victim table did not allocate";
+                    return false;
+                }
+                std::memset(F->soft_vic_h, 0, sv_bytes);
+                cudaMemset(F->soft_vic_d, 0, sv_bytes);
+                F->md.soft_vic = F->soft_vic_d;
+                std::fprintf(stderr, "glm fast: CUDA%d soft-spare mode enabled (100%% live VRAM slots, %d victims/layer)\n",
+                             dev_, gf::kSoftVictims);
+            }
         }
         if (balanced_ram && n_parts_ != 1) {
             err = "glm fast: MAYA_GLM_RAM_BALANCED currently requires one GPU";
@@ -4567,13 +4648,15 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     // (MAYA_GLM_CPU_COLD=0: the last ones in route order instead)
     const char* cv = getenv("MAYA_GLM_CPU_COLD");
     if ((cv == nullptr || std::atoi(cv) != 0) && F->cnt.size() == (size_t) F->n_keys) {
-        if (cudaMalloc((void**) &F->dcnt_d, (size_t) F->n_keys * sizeof(unsigned int)) != cudaSuccess) {
-            err = "glm fast: the CPU lane's route counts did not allocate";
-            return false;
+        if (F->dcnt_d == nullptr) {
+            if (cudaMalloc((void**) &F->dcnt_d, (size_t) F->n_keys * sizeof(unsigned int)) != cudaSuccess) {
+                err = "glm fast: the CPU lane's route counts did not allocate";
+                return false;
+            }
+            upload_staged(F->stage.empty() ? nullptr : F->stage[0], F->stage_bytes, F->dcnt_d, F->cnt.data(),
+                          (size_t) F->n_keys * sizeof(unsigned int));
+            F->md.dcnt = F->dcnt_d;
         }
-        upload_staged(F->stage.empty() ? nullptr : F->stage[0], F->stage_bytes, F->dcnt_d, F->cnt.data(),
-                      (size_t) F->n_keys * sizeof(unsigned int));
-        F->md.dcnt = F->dcnt_d;
     }
     std::fprintf(stderr, "glm fast: CUDA%d CPU lane: %d threads%s, an expert %.3f ms on the CPU vs %.3f ms over PCIe -> "
                          "of 0..8 RAM-tier experts the CPU takes%s\n", dev_, threads,
@@ -4967,12 +5050,15 @@ bool Glm5Model::fast_warm(std::string& err) {
     for (int il = l0_; il < lt_; ++il) {
         if (!F->L[(size_t) il].moe) continue;
         auto& P = F->lp[(size_t) il];
-        const int nv = glmfast::warm_pool_slots(F->unified_memory, P.n, g.n_expert, gf::kSpares);
+        const int nv = F->soft_spare
+                           ? std::min(P.n, g.n_expert)
+                           : glmfast::warm_pool_slots(F->unified_memory, P.n, g.n_expert, gf::kSpares);
         for (int j = 0; j < nv; ++j) {
             const int e = order[(size_t) il][(size_t) j];
             const int key = il * g.n_expert + e;
             P.key[(size_t) j] = e;
             P.st[(size_t) j] = FastState::kResident;
+            if (F->soft_spare) P.tick[(size_t) j] = (uint64_t) (nv - j);
             F->slot_of[(size_t) key] = j;
             th[(size_t) key] = (unsigned long long) P.slot_ptr(j);
             if (!F->ram_mirror) jobs.push_back(Job{il, e, P.slot_ptr(j), true});
@@ -5163,6 +5249,9 @@ void Glm5Model::fast_destroy() {
     if (F->cpu_ans_h) cudaFreeHost(F->cpu_ans_h);
     if (F->cpu_seq_d) cudaFree(F->cpu_seq_d);
     if (F->dcnt_d) cudaFree(F->dcnt_d);
+    if (F->dheat_h) cudaFreeHost(F->dheat_h);
+    if (F->soft_vic_h) cudaFreeHost(F->soft_vic_h);
+    if (F->soft_vic_d) cudaFree(F->soft_vic_d);
     if (F->spec_live_h) cudaFreeHost(F->spec_live_h);   // (MAYA_GLM_SPEC_CANCEL)
     if (F->spec_skip_d) cudaFree(F->spec_skip_d);
     if (F->defer_post) cudaFree(F->defer_post);   // (MAYA_GLM_DEFER_CPU)
@@ -5880,9 +5969,15 @@ void Glm5Model::fast_service() {
             }
             uint64_t nh = 0;
             glmheat::HeatTable* heat = glmheat::route(this, F->cnt.size(), il);   // glm-dsa B15.8 (null: off)
+            if (F->dual_ema) F->ema_routed[(size_t) il] = 1;
             for (int i = 0; i < K; ++i) {
                 const int key = il * g.n_expert + ids[i];
                 if (F->cnt[(size_t) key] < (1u << 24)) ++F->cnt[(size_t) key];
+                if (F->dual_ema) {
+                    const float rw = F->ema_rank_w ? (1.35f - 0.10f * (float) i) : 1.0f;
+                    F->ema_fast[(size_t) key] += rw;
+                    F->ema_slow[(size_t) key] += rw;
+                }
                 if (heat) heat->hit((size_t) key);   // glm-dsa B15.8
                 if (++F->usage[(size_t) key] >= (1u << 30))
                     for (auto& u : F->usage) u >>= 1;
@@ -5914,9 +6009,15 @@ void Glm5Model::fast_service() {
                     if (rs0 >= 0) R.tick[(size_t) rs0] = F->clock;
                 }
                 if ((promo >> i) & 1u) {
-                    // the device filled one of this layer's spares with it: resident from now on
+                    // the device filled one of this layer's spares (or soft-victim slots) with it: resident from now on
                     const int s = P.slot_index(rq->promo_ptr[i]);
                     if (s >= 0 && s < P.n) {
+                        if (F->soft_spare && P.st[(size_t) s] == FastState::kResident &&
+                            P.key[(size_t) s] >= 0 && P.key[(size_t) s] != ids[i]) {
+                            const int old_key = il * g.n_expert + P.key[(size_t) s];
+                            if (F->slot_of[(size_t) old_key] == s) F->slot_of[(size_t) old_key] = -1;
+                            ++P.evictions;
+                        }
                         P.st[(size_t) s] = FastState::kResident;
                         P.key[(size_t) s] = ids[i];
                         P.tick[(size_t) s] = F->clock;
@@ -6672,7 +6773,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
     F->draining.swap(still);
     // (3)
     for (int il = l0_; il < lt_; ++il) {
-        if (F->bg_hold) break;   // lending retires moves without starting spare-refill demotions
+        if (F->bg_hold || F->soft_spare) break;   // soft-spare keeps all slots live; lending retires moves without spare demotions
         auto& P = F->lp[(size_t) il];
         if (P.n == 0) continue;
         auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
@@ -7029,6 +7130,80 @@ bool Glm5Model::fast_boundary(std::string& err) {
         cudaGetLastError();
 #endif
     flush();
+    // Dual-EMA decay & upload + Soft-Spare victim table selection (runs after Step 5 so kLanding slots are excluded)
+    if (ok && (F->dual_ema || F->soft_spare)) {
+        const int NL = (int) F->L.size();
+        const int NE = g.n_expert;
+        if (F->dual_ema) {
+            const float gf = F->ema_g_fast, gs = F->ema_g_slow, wf = F->ema_w_fast, ws = 1.0f - wf;
+            for (int il = l0_; il < lt_; ++il) {
+                if (!F->L[(size_t) il].moe) continue;
+                const size_t base = (size_t) il * NE;
+                if (F->ema_routed[(size_t) il]) {
+                    F->ema_routed[(size_t) il] = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        const float f = F->ema_fast[base + (size_t) e] * gf;
+                        const float sl = F->ema_slow[base + (size_t) e] * gs;
+                        F->ema_fast[base + (size_t) e] = f;
+                        F->ema_slow[base + (size_t) e] = sl;
+                        const float sc = wf * f + ws * sl;
+                        F->dheat_h[base + (size_t) e] = sc >= 1e6f ? 1024000000u : (unsigned int) (sc * 1024.0f + 0.5f);
+                    }
+                } else {
+                    for (int e = 0; e < NE; ++e) {
+                        const float sc = wf * F->ema_fast[base + (size_t) e] + ws * F->ema_slow[base + (size_t) e];
+                        F->dheat_h[base + (size_t) e] = sc >= 1e6f ? 1024000000u : (unsigned int) (sc * 1024.0f + 0.5f);
+                    }
+                }
+            }
+            ok = glmfast::cuda_ok(cudaMemcpyAsync(F->dcnt_d, F->dheat_h, (size_t) F->n_keys * sizeof(unsigned int),
+                                                  cudaMemcpyHostToDevice, F->cs), "glm dual_ema upload", err);
+        }
+        if (ok && F->soft_spare) {
+            for (int il = l0_; il < lt_; ++il) {
+                gf::SoftVictim* out = F->soft_vic_h + (size_t) il * gf::kSoftVictims;
+                for (int j = 0; j < gf::kSoftVictims; ++j) out[j] = gf::SoftVictim{0ull, -1, 0u};
+                if (!F->L[(size_t) il].moe || F->bg_hold) continue;
+                const auto& P = F->lp[(size_t) il];
+                if (P.n == 0 || P.n >= NE) continue;
+                int picked[gf::kSoftVictims];
+                int np = 0;
+                // (a) kFree slots first (e.g. after prefill lend_tail): zero eviction cost!
+                for (int s2 = 0; s2 < P.n && np < gf::kSoftVictims; ++s2) {
+                    if (P.st[(size_t) s2] == FastState::kFree) {
+                        out[np] = gf::SoftVictim{(unsigned long long) P.slot_ptr(s2), -1, 0u};
+                        picked[np++] = s2;
+                    }
+                }
+                // (b) Fill remaining victim slots with coldest kResident experts (Dual-EMA or LRU)
+                const size_t base = (size_t) il * NE;
+                while (np < gf::kSoftVictims) {
+                    int best_s = -1;
+                    unsigned int best_sc = UINT32_MAX;
+                    uint64_t best_tk = UINT64_MAX;
+                    for (int s2 = 0; s2 < P.n; ++s2) {
+                        if (P.st[(size_t) s2] != FastState::kResident || P.key[(size_t) s2] < 0) continue;
+                        bool dup = false;
+                        for (int q = 0; q < np; ++q) dup |= (picked[q] == s2);
+                        if (dup) continue;
+                        const unsigned int sc = F->dual_ema ? F->dheat_h[base + (size_t) P.key[(size_t) s2]] : 0u;
+                        const uint64_t tk = P.tick[(size_t) s2];
+                        if (sc < best_sc || (sc == best_sc && tk < best_tk)) {
+                            best_sc = sc;
+                            best_tk = tk;
+                            best_s = s2;
+                        }
+                    }
+                    if (best_s < 0) break;
+                    out[np] = gf::SoftVictim{(unsigned long long) P.slot_ptr(best_s), P.key[(size_t) best_s], best_sc};
+                    picked[np++] = best_s;
+                }
+            }
+            ok = glmfast::cuda_ok(cudaMemcpyAsync(F->soft_vic_d, F->soft_vic_h,
+                                                  (size_t) NL * gf::kSoftVictims * sizeof(gf::SoftVictim),
+                                                  cudaMemcpyHostToDevice, F->cs), "glm soft_vic upload", err);
+        }
+    }
     if (ok && !fast_helper_adapt(err)) return false;
     if (glmfast::dt_on()) {
         uint64_t hs = glmfast::dt_fnv(F->slot_of.data(), F->slot_of.size() * sizeof(int));
@@ -7472,8 +7647,14 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     if (!empty && skip_empty) {
         gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
     } else if (!empty) {
-        gf::moe_wait(md, g.n_embd, s);
-        if (F->prof_on) F->mark("moe_wait");
+        static const bool skip_wait_env = [] {
+            const char* v = getenv("MAYA_GLM_SKIP_WAIT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (!(skip_wait_env && F->ram_mirror && !rows)) {
+            gf::moe_wait(md, g.n_embd, s);
+            if (F->prof_on) F->mark("moe_wait");
+        }
         if (overlap) {
             if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
                 err = "glm fast: resident shared expert down";
