@@ -4489,12 +4489,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             int apf_n = 0;
             int apf_id[kAttnPfMax];
             unsigned long long apf_dst[kAttnPfMax];
-            if (a.d.apf->layer == a.layer) {
-                apf_n = a.d.apf->n;
+            const volatile AttnPfState* vapf = a.d.apf;
+            if (vapf->layer == a.layer) {
+                __threadfence();
+                apf_n = vapf->n;
                 if (apf_n > kAttnPfMax) apf_n = kAttnPfMax;
                 for (int p = 0; p < apf_n; ++p) {
-                    apf_id[p] = a.d.apf->ids[p];
-                    apf_dst[p] = a.d.apf->dst[p];
+                    apf_id[p] = vapf->ids[p];
+                    apf_dst[p] = vapf->dst[p];
                 }
                 a.d.apf->layer = -1;
             }
@@ -4803,31 +4805,47 @@ __global__ void __launch_bounds__(256) moe_prefetch_kernel(MoeDev d, size_t n16)
     }
 }
 
-// Self-layer attention-overlapped prefetch: BF16/F32 router GEMV with optional ffn_norm/attn_norm rescaling in smem.
+// Self-layer attention-overlapped prefetch: fast BF16/F32 router GEMV with precomputed norm_ratio (no smem bottleneck).
 __global__ void __launch_bounds__(256) attn_pred_router_kernel(const void* __restrict__ router_w, int router_type,
                                                                const float* __restrict__ x,
-                                                               const float* __restrict__ attn_norm,
-                                                               const float* __restrict__ ffn_norm,
+                                                               const float* __restrict__ norm_ratio,
                                                                int n_embd, int n_expert,
-                                                               float* __restrict__ logits_out, bool rescale_norm) {
-    extern __shared__ float s_x[];
-    for (int e = threadIdx.x; e < n_embd; e += blockDim.x) {
-        float v = x[e];
-        if (rescale_norm && attn_norm != nullptr && ffn_norm != nullptr) {
-            const float a = attn_norm[e];
-            v = fabsf(a) > 1e-12f ? (v * (ffn_norm[e] / a)) : 0.0f;
-        }
-        s_x[e] = v;
-    }
-    __syncthreads();
+                                                               float* __restrict__ logits_out) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= n_expert) return;
     float s = 0.0f;
     if (router_type == kTypeBF16) {
-        s = row_dot_bf16((const uint16_t*) router_w + (size_t) row * n_embd, s_x, n_embd, lane);
+        if (norm_ratio == nullptr) {
+            s = row_dot_bf16((const uint16_t*) router_w + (size_t) row * n_embd, x, n_embd, lane);
+        } else {
+            const uint4* r8 = (const uint4*) ((const uint16_t*) router_w + (size_t) row * n_embd);
+            const float4* x4 = (const float4*) x;
+            const float4* nr4 = (const float4*) norm_ratio;
+            for (int k = lane; k < n_embd / 8; k += 32) {
+                const uint4 w = r8[k];
+                const float4 xa = x4[2 * k], xb = x4[2 * k + 1];
+                const float4 ra = nr4[2 * k], rb = nr4[2 * k + 1];
+                s += __uint_as_float(w.x << 16) * (xa.x * ra.x) + __uint_as_float(w.x & 0xffff0000u) * (xa.y * ra.y) +
+                     __uint_as_float(w.y << 16) * (xa.z * ra.z) + __uint_as_float(w.y & 0xffff0000u) * (xa.w * ra.w) +
+                     __uint_as_float(w.z << 16) * (xb.x * rb.x) + __uint_as_float(w.z & 0xffff0000u) * (xb.y * rb.y) +
+                     __uint_as_float(w.w << 16) * (xb.z * rb.z) + __uint_as_float(w.w & 0xffff0000u) * (xb.w * rb.w);
+            }
+            s = warp_sum(s);
+        }
     } else if (router_type == kTypeF32) {
-        s = row_dot_f32((const float*) router_w + (size_t) row * n_embd, s_x, n_embd, lane);
+        if (norm_ratio == nullptr) {
+            s = row_dot_f32((const float*) router_w + (size_t) row * n_embd, x, n_embd, lane);
+        } else {
+            const float4* r4 = (const float4*) ((const float*) router_w + (size_t) row * n_embd);
+            const float4* x4 = (const float4*) x;
+            const float4* nr4 = (const float4*) norm_ratio;
+            for (int k = lane; k < n_embd / 4; k += 32) {
+                const float4 w = r4[k], xv = x4[k], rv = nr4[k];
+                s += w.x * (xv.x * rv.x) + w.y * (xv.y * rv.y) + w.z * (xv.z * rv.z) + w.w * (xv.w * rv.w);
+            }
+            s = warp_sum(s);
+        }
     }
     if (lane == 0) logits_out[row] = s;
 }
@@ -4836,7 +4854,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_plan_kernel(const float* __re
                                                                const float* __restrict__ bias,
                                                                int n_expert, int k, int layer, MoeDev d,
                                                                unsigned long long stage_base, size_t stage_stride,
-                                                               int max_pf, int pf_rank) {
+                                                               int max_pf, int pf_rank, bool is_dsa) {
     const int tid = threadIdx.x;
     __shared__ float s_sel[512];
     __shared__ int s_ids[8];
@@ -4882,6 +4900,8 @@ __global__ void __launch_bounds__(256) moe_attn_pf_plan_kernel(const float* __re
             }
         }
         d.apf->n = npf;
+        if (is_dsa && npf > 0) d.apf->dsa_req_seq = d.apf->dsa_req_seq + 1u;
+        __threadfence();
         d.apf->layer = layer;
         d.apf->stat_issued += (unsigned long long) npf;
         d.apf->stat_layers += 1ull;
@@ -4896,6 +4916,24 @@ __global__ void __launch_bounds__(256) moe_attn_pf_copy_kernel(const AttnPfState
         for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
             t[j] = s[j];
     }
+}
+
+__global__ void moe_attn_pf_mark_done_kernel(AttnPfState* apf) {
+    __threadfence();
+    *(volatile unsigned int*) &apf->dsa_done_seq = *(volatile unsigned int*) &apf->dsa_req_seq;
+    __threadfence();
+}
+
+__global__ void moe_attn_pf_wait_dsa_kernel(AttnPfState* apf) {
+    const unsigned int req = *(volatile unsigned int*) &apf->dsa_req_seq;
+    if (*(volatile unsigned int*) &apf->dsa_done_seq == req) return;
+    const long long t0 = clock64();
+    while (*(volatile unsigned int*) &apf->dsa_done_seq != req && clock64() - t0 < (1ll << 29)) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __nanosleep(100);
+#endif
+    }
+    __threadfence();
 }
 
 __global__ void __launch_bounds__(256) moe_attn_pf_d2d_kernel(const AttnPfState* apf, int k, size_t n16) {
@@ -7482,24 +7520,34 @@ void moe_prefetch(const MoeDev& d, size_t blob_bytes, cudaStream_t s) {
     launch_check("moe_prefetch");
 }
 
-void attn_pred_router(const void* router_w, int router_type, const float* x, const float* attn_norm,
-                      const float* ffn_norm, int n_embd, int n_expert, float* logits_out, bool rescale_norm,
-                      cudaStream_t s) {
+void attn_pred_router(const void* router_w, int router_type, const float* x, const float* norm_ratio,
+                      int n_embd, int n_expert, float* logits_out, cudaStream_t s) {
     const int blocks = (n_expert + 7) / 8;
-    attn_pred_router_kernel<<<blocks, 256, (size_t) n_embd * sizeof(float), s>>>(
-        router_w, router_type, x, attn_norm, ffn_norm, n_embd, n_expert, logits_out, rescale_norm);
+    attn_pred_router_kernel<<<blocks, 256, 0, s>>>(router_w, router_type, x, norm_ratio, n_embd, n_expert, logits_out);
     launch_check("attn_pred_router");
 }
 
 void moe_attn_pf_plan(const float* logits, const float* bias, int n_expert, int k, int layer, const MoeDev& d,
-                      unsigned long long stage_base, size_t stage_stride, int max_pf, int pf_rank, cudaStream_t s) {
-    moe_attn_pf_plan_kernel<<<1, 256, 0, s>>>(logits, bias, n_expert, k, layer, d, stage_base, stage_stride, max_pf, pf_rank);
+                      unsigned long long stage_base, size_t stage_stride, int max_pf, int pf_rank, bool is_dsa,
+                      cudaStream_t s) {
+    moe_attn_pf_plan_kernel<<<1, 256, 0, s>>>(logits, bias, n_expert, k, layer, d, stage_base, stage_stride,
+                                              max_pf, pf_rank, is_dsa);
     launch_check("moe_attn_pf_plan");
 }
 
 void moe_attn_pf_copy(const AttnPfState* apf, size_t blob_bytes, int blocks, cudaStream_t s) {
     moe_attn_pf_copy_kernel<<<std::max(1, blocks), 256, 0, s>>>(apf, (blob_bytes + 15) / 16);
     launch_check("moe_attn_pf_copy");
+}
+
+void moe_attn_pf_mark_done(AttnPfState* apf, cudaStream_t s) {
+    moe_attn_pf_mark_done_kernel<<<1, 1, 0, s>>>(apf);
+    launch_check("moe_attn_pf_mark_done");
+}
+
+void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s) {
+    moe_attn_pf_wait_dsa_kernel<<<1, 1, 0, s>>>(apf);
+    launch_check("moe_attn_pf_wait_dsa");
 }
 
 void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s) {

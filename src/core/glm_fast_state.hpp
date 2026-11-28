@@ -1065,8 +1065,11 @@ struct Glm5Model::FastState {
     uint8_t* apf_stage = nullptr;            // device [max(attn_pf_n, attn_pf_dsa_n) * apf_stage_stride]
     size_t apf_stage_stride = 0;
     gf::AttnPfState* apf_d = nullptr;        // device AttnPfState
+    float* apf_x = nullptr;                  // device [n_embd] scratch copy of F->x for zero-wait DSA prefetch
+    float* apf_ratios = nullptr;             // device [n_layers * n_embd] precomputed ffn_norm / attn_norm
     cudaEvent_t ev_pred2 = nullptr;          // fork event for attention prefetch
-    cudaEvent_t ev_pf2 = nullptr;            // join event for DSA attention prefetch before ffn_body graph
+    cudaEvent_t ev_x_done = nullptr;         // KDA-graph-internal event after attn_pred_router + plan on F->ps
+    cudaEvent_t ev_pf2 = nullptr;            // join event (reserved)
     cudaEvent_t ev_d2d = nullptr;            // join event for deferred VRAM-to-VRAM promotion copy
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)

@@ -319,6 +319,8 @@ struct AttnPfState {
     unsigned int phase2_mask;
     unsigned long long d2d_src[8];
     unsigned long long d2d_dst[8];
+    unsigned int dsa_req_seq;
+    unsigned int dsa_done_seq;
     unsigned long long stat_issued;
     unsigned long long stat_hits;
     unsigned long long stat_layers;
@@ -519,12 +521,14 @@ void moe_cpu_wait_streams(const MoeDev& d, int n_embd, const float* post, float*
 void moe_prefetch(const MoeDev& d, size_t blob_bytes, cudaStream_t s);
 /// Self-layer attention-overlapped prefetch: router prediction on attn_norm x (optionally rescaled by ffn_norm/attn_norm),
 /// missing-expert plan into staging slots, and async side-stream PCIe copy concurrent with Attention.
-void attn_pred_router(const void* router_w, int router_type, const float* x, const float* attn_norm,
-                      const float* ffn_norm, int n_embd, int n_expert, float* logits_out, bool rescale_norm,
-                      cudaStream_t s);
+void attn_pred_router(const void* router_w, int router_type, const float* x, const float* norm_ratio,
+                      int n_embd, int n_expert, float* logits_out, cudaStream_t s);
 void moe_attn_pf_plan(const float* logits, const float* bias, int n_expert, int k, int layer, const MoeDev& d,
-                      unsigned long long stage_base, size_t stage_stride, int max_pf, int pf_rank, cudaStream_t s);
+                      unsigned long long stage_base, size_t stage_stride, int max_pf, int pf_rank, bool is_dsa,
+                      cudaStream_t s);
 void moe_attn_pf_copy(const AttnPfState* apf, size_t blob_bytes, int blocks, cudaStream_t s);
+void moe_attn_pf_mark_done(AttnPfState* apf, cudaStream_t s);
+void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s);
 void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s);
 /// MAYA_GLM_PF_CE: need = (this route prefetched anything) ? its seq : 0 - read after the route, on its stream
 void moe_pf_need(const MoeDev& d, unsigned int* need, cudaStream_t s);
