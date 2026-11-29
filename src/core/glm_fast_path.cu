@@ -1839,17 +1839,44 @@ bool Glm5Model::fast_setup(std::string& err) {
         // layer rather than spending the capped budget on uneven partitions/spares
         // (a complete pool likewise: every layer already holds all of its experts).
         const char* quota_file = getenv("MAYA_GLM_QUOTA_FILE");
-        if (quota_file != nullptr && quota_file[0] != '\0' && !(F->unified_memory && per == g.n_expert) &&
+        const char* quota_builtin = getenv("MAYA_GLM_QUOTA_BUILTIN");
+        const bool has_quota_file = (quota_file != nullptr && quota_file[0] != '\0');
+        const bool has_quota_builtin = (!has_quota_file && quota_builtin != nullptr &&
+                                        (std::strcmp(quota_builtin, "maya-m") == 0 ||
+                                         std::strcmp(quota_builtin, "maya-l") == 0));
+        if ((has_quota_file || has_quota_builtin) && !(F->unified_memory && per == g.n_expert) &&
             !F->complete && !no_pool) {
-            std::ifstream qf(quota_file);
             std::vector<double> qw((size_t) NL, 0.0);
             double qsum = 0.0;
-            int ql = -1;
-            double qv = 0.0;
-            while (qf >> ql >> qv) {
-                if (ql >= l0_ && ql < lt_ && F->L[(size_t) ql].moe && qv > 0.0) {
-                    qw[(size_t) ql] = qv;
-                    qsum += qv;
+            if (has_quota_file) {
+                std::ifstream qf(quota_file);
+                int ql = -1;
+                double qv = 0.0;
+                while (qf >> ql >> qv) {
+                    if (ql >= l0_ && ql < lt_ && F->L[(size_t) ql].moe && qv > 0.0) {
+                        qw[(size_t) ql] = qv;
+                        qsum += qv;
+                    }
+                }
+            } else {
+                // Validated per-layer quota tables (layers 3..44) for Maya-M and Maya-L
+                static const int kQuotaMayaM[42] = {
+                    112, 88, 80, 64, 88, 80, 72, 80, 80, 56, 72, 48, 64, 64,
+                     58, 48, 48, 56, 72, 80, 64, 64, 48, 56, 56, 56, 49, 56,
+                     56, 72, 56, 48, 48, 48, 56, 48, 48, 56, 56, 56, 56, 56
+                };
+                static const int kQuotaMayaL[42] = {
+                     60, 56, 52, 52, 48, 56, 64, 60, 48, 40, 40, 44, 48, 44,
+                     44, 44, 44, 48, 44, 52, 48, 48, 40, 36, 40, 40, 44, 40,
+                     36, 44, 40, 44, 36, 40, 40, 36, 44, 44, 48, 36, 48, 48
+                };
+                const int* tbl = (std::strcmp(quota_builtin, "maya-m") == 0) ? kQuotaMayaM : kQuotaMayaL;
+                for (int i = 0; i < 42; ++i) {
+                    const int ql = 3 + i;
+                    if (ql >= l0_ && ql < lt_ && F->L[(size_t) ql].moe && tbl[i] > 0) {
+                        qw[(size_t) ql] = (double) tbl[i];
+                        qsum += (double) tbl[i];
+                    }
                 }
             }
             if (qsum > 0.0) {
@@ -1879,7 +1906,10 @@ bool Glm5Model::fast_setup(std::string& err) {
                     ++nsl[(size_t) best];
                     used += slot_stride(best);
                 }
-                std::fprintf(stderr, "glm fast: CUDA%d loaded per-layer quota weights from %s\n", dev_, quota_file);
+                if (has_quota_file)
+                    std::fprintf(stderr, "glm fast: CUDA%d loaded per-layer quota weights from %s\n", dev_, quota_file);
+                else
+                    std::fprintf(stderr, "glm fast: CUDA%d loaded built-in per-layer quota weights (%s)\n", dev_, quota_builtin);
             }
         } else if (getenv("MAYA_GLM_UNIFORM_SLOTS") == nullptr && !(F->unified_memory && per == g.n_expert) &&
             !F->complete && !no_pool) {

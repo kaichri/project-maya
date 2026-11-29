@@ -3110,6 +3110,8 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
 
     // 3. native_experts.txt: per MoE layer, the expert types and blob offsets
     pack_layers_.assign((size_t) g_.n_layers, NativeLayer{});
+    int auto_n_moe = 0, auto_gu7 = -1, auto_d7 = -1, auto_d3 = -1;
+    uint64_t auto_blob_max = 0;
     {
         std::ifstream ne(pack_dir + "/native_experts.txt");
         std::string line;
@@ -3123,6 +3125,10 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             std::string w;
             while (ss >> w) names.push_back(w);
             if (layer < 0 || layer >= g_.n_layers) continue;
+            ++auto_n_moe;
+            if (blob > auto_blob_max) auto_blob_max = blob;
+            if (layer == 3) auto_d3 = dty;
+            if (layer == 7) { auto_gu7 = gu; auto_d7 = dty; }
             NativeLayer nl;
             nl.layer = layer;
             if (!maya::kernels::cpu::native_fmt(gu, dty, g_.n_embd, g_.n_ff_exp, nl.fmt, err)) return false;
@@ -3173,6 +3179,91 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                 }
             }
             pack_layers_[(size_t) layer] = std::move(nl);
+        }
+    }
+
+    // 3a. Unified engine auto-profile (MAYA_GLM_AUTO_PROFILE=1): detect Maya-M vs Maya-L from exact expert
+    //     signatures and set validated model-specific defaults only for env vars not explicitly overridden.
+    //     Note: fast_mode_ is assigned later (~line 3356), so check MAYA_GLM_SLOW directly here.
+    if (getenv("MAYA_GLM_SLOW") == nullptr && n_parts_ == 1 && getenv("MAYA_GLM_AUTO_PROFILE") != nullptr &&
+        std::atoi(getenv("MAYA_GLM_AUTO_PROFILE")) != 0) {
+        const bool is_maya_m = (auto_n_moe == 42 && g_.n_expert == 288 && auto_blob_max == 8978432ull &&
+                                auto_gu7 == 22 && auto_d7 == 18 && auto_d3 == 21);
+        const bool is_maya_l = (auto_n_moe == 42 && g_.n_expert == 288 && auto_blob_max == 12976128ull &&
+                                auto_gu7 == 21 && auto_d7 == 23 && auto_d3 == 13);
+        if (is_maya_m || is_maya_l) {
+            auto set_if_unset = [](const char* k, const char* v) {
+                if (getenv(k) != nullptr) return;
+#ifdef _WIN32
+                _putenv_s(k, v);
+#else
+                setenv(k, v, 0);
+#endif
+            };
+            // Shared validated native GPU-only v3/v2 engine parameters
+            set_if_unset("MAYA_GLM_PIN_PIECE_MB", "256");
+            set_if_unset("MAYA_GLM_MTP_DECODE", "0");
+            set_if_unset("MAYA_GLM_AHEAD", "0");
+            set_if_unset("MAYA_GLM_NO_SPEC", "1");
+            set_if_unset("MAYA_GLM_RAM_RESIDENT", "1");
+            set_if_unset("MAYA_GLM_RAM_BALANCED", "1");
+            set_if_unset("MAYA_GLM_RAM_MIRROR", "1");
+            set_if_unset("MAYA_GLM_PROMOTE_MIN", "4");
+            set_if_unset("MAYA_GLM_PROMOTE", "0");
+            set_if_unset("MAYA_GLM_DUAL_EMA", "1");
+            set_if_unset("MAYA_GLM_SOFT_SPARE", "1");
+            set_if_unset("MAYA_GLM_SOFT_UNCOND", "1");
+            set_if_unset("MAYA_GLM_EMA_GFAST", "0.70");
+            set_if_unset("MAYA_GLM_EMA_GSLOW", "0.97");
+            set_if_unset("MAYA_GLM_EMA_WFAST", "0.75");
+            set_if_unset("MAYA_GLM_NEAR_WF", "0.50");
+            set_if_unset("MAYA_GLM_NEAR_WS", "0.25");
+            set_if_unset("MAYA_GLM_NEAR_K", "16");
+            set_if_unset("MAYA_GLM_MARKOV_W", "0.35");
+            set_if_unset("MAYA_GLM_COOC_W", "0.25");
+            set_if_unset("MAYA_GLM_MARKOV_DECAY", "0.96");
+            set_if_unset("MAYA_VRAM_LATE_MB", "0");
+            set_if_unset("MAYA_GLM_FORK_OVERLAP", "1");
+            set_if_unset("MAYA_GLM_SPLIT_FETCH", "1");
+            set_if_unset("MAYA_GLM_DEV_ROUTE", "1");
+            set_if_unset("MAYA_GLM_CPU_PLAN", "000000000");
+            set_if_unset("MAYA_GLM_ATTN_PF_N", "1");
+            set_if_unset("MAYA_GLM_ATTN_PF_RANK", "8");
+            set_if_unset("MAYA_GLM_ATTN_PF_RESCALE", "1");
+            set_if_unset("MAYA_GLM_ATTN_PF_FUSED", "2");
+            set_if_unset("MAYA_GLM_ATTN_PF_HC", "2");
+            set_if_unset("MAYA_GLM_APF_PLAN_BLOCKS", "36");
+            set_if_unset("MAYA_GLM_BND_OVERLAP", "1");
+            set_if_unset("MAYA_GLM_SEG_GRAPH", "1");
+            set_if_unset("MAYA_GLM_DEFER_D2D", "1");
+            set_if_unset("MAYA_GLM_DSA_GRAPH", "1");
+            set_if_unset("MAYA_GLM_GHOST_WIN", "16");
+            if (is_maya_m) {
+                // Model-specific validated Maya-M v3 parameters (full APF; GU-only costs -0.31 tok/s on Maya-M)
+                set_if_unset("MAYA_GLM_FETCH_BLOCKS", "24");
+                set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "16");
+                set_if_unset("MAYA_GLM_ATTN_PF_GU_MASK", "0x0");
+                set_if_unset("MAYA_GLM_ATTN_PF_GU_MARGIN", "0.0");
+                set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-m");
+                std::fprintf(stderr, "glm auto-profile: CUDA%d detected Maya-M (42 MoE, blob_max=%llu, gu=%d/d=%d) "
+                                     "-> Maya-M v3 native profile (fetch_blk=24, apf_blk=16, gu_mask=0x0, builtin quotas)\n",
+                             dev_, (unsigned long long) auto_blob_max, auto_gu7, auto_d7);
+            } else {
+                // Model-specific validated Maya-L v2 parameters (15-layer GU-only APF + margin 0.04)
+                set_if_unset("MAYA_GLM_FETCH_BLOCKS", "20");
+                set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "20");
+                set_if_unset("MAYA_GLM_ATTN_PF_GU_MASK", "0x40613767010");
+                set_if_unset("MAYA_GLM_ATTN_PF_GU_MARGIN", "0.04");
+                set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-l");
+                std::fprintf(stderr, "glm auto-profile: CUDA%d detected Maya-L (42 MoE, blob_max=%llu, gu=%d/d=%d) "
+                                     "-> Maya-L v2 native profile (fetch_blk=20, apf_blk=20, gu_mask=0x40613767010, "
+                                     "gu_margin=0.04, builtin quotas)\n",
+                             dev_, (unsigned long long) auto_blob_max, auto_gu7, auto_d7);
+            }
+        } else {
+            std::fprintf(stderr, "glm auto-profile: CUDA%d unrecognized pack (n_moe=%d, n_exp=%d, blob_max=%llu) "
+                                 "-> keeping explicit/default flags\n",
+                         dev_, auto_n_moe, g_.n_expert, (unsigned long long) auto_blob_max);
         }
     }
 
