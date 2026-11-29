@@ -321,10 +321,22 @@ struct AttnPfState {
     unsigned long long d2d_dst[8];
     unsigned int dsa_req_seq;
     unsigned int dsa_done_seq;
+    // Monotonic grid-barrier counters & double-buffered HC reduction scratch for fused persistent kernel
+    unsigned int bar_cnt;
+    unsigned int plan_gen;
+    unsigned int dsa_copy_cnt;
+    unsigned int hc_bar1;
+    unsigned int hc_gen1;
+    unsigned int hc_bar2;
+    unsigned int hc_gen2;
+    float hc_red[2][6];
+    float comb_copy[16];
     unsigned long long stat_issued;
     unsigned long long stat_hits;
     unsigned long long stat_layers;
     unsigned long long stat_top_hits;
+    unsigned long long stat_layer_issued[64];
+    unsigned long long stat_layer_hits[64];
 };
 /// The per-device routing state (device memory unless noted).
 struct MoeDev {
@@ -530,6 +542,41 @@ void moe_attn_pf_copy(const AttnPfState* apf, size_t blob_bytes, int blocks, cud
 void moe_attn_pf_mark_done(AttnPfState* apf, cudaStream_t s);
 void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s);
 void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s);
+/// Fused persistent self-layer attention prefetch (optional HC pre-mix + router GEMV + confidence-gated plan + PCIe copy + DSA mark_done)
+/// eliminating the ~40 us SM-starvation launch gap between router and plan behind KDA mv_kernel_t.
+struct AttnPfFusedArgs {
+    const void* router_w = nullptr;
+    int router_type = 0;
+    const float* x = nullptr;          // input x (apf_x) when hc_mode == 0
+    const float* norm_ratio = nullptr; // precomputed ffn_norm/attn_norm when hc_mode == 0
+    float* x_buf = nullptr;            // scratch [n_embd] for HC-mixed x when hc_mode > 0
+    const float* R_old = nullptr;      // [4, n_embd] HC residual streams
+    const float* comb = nullptr;       // [16] 4x4 Sinkhorn mixing matrix (comb_copy)
+    const uint16_t* hc_ffn_fn = nullptr;
+    const float* hc_ffn_scale = nullptr;
+    const float* hc_ffn_base = nullptr;
+    const float* ffn_norm = nullptr;
+    float norm_eps = 1e-5f;
+    float hc_eps = 1e-6f;
+    int hc_mode = 0;                   // 0: rescaled x, 1: HC base pre_ffn @ comb @ Rc, 2: exact hc_ffn_fn on comb @ Rc
+    int n_embd = 0;
+    int n_expert = 0;
+    int k = 8;
+    int layer = 0;
+    float* logits_out = nullptr;
+    const float* bias = nullptr;
+    MoeDev d{};
+    unsigned long long stage_base = 0;
+    size_t stage_stride = 0;
+    size_t blob_bytes = 0;
+    int max_pf = 1;
+    int pf_rank = 6;
+    int pf_rank2 = 3;
+    float min_margin = 0.0f;
+    float min_margin2 = 0.0f;
+    bool is_dsa = false;
+};
+void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s);
 /// MAYA_GLM_PF_CE: need = (this route prefetched anything) ? its seq : 0 - read after the route, on its stream
 void moe_pf_need(const MoeDev& d, unsigned int* need, cudaStream_t s);
 /// MAYA_GLM_PF_CE: hold the stream until flag reaches need (no-op for need 0; gives up after ~25 s)

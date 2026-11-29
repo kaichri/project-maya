@@ -1344,10 +1344,24 @@ bool Glm5Model::fast_setup(std::string& err) {
             F->attn_pf_dsa_n = F->attn_pf_n;
         if (const char* apr = getenv("MAYA_GLM_ATTN_PF_RANK"))
             F->attn_pf_rank = std::max(1, std::min(8, std::atoi(apr)));
+        if (const char* apdr = getenv("MAYA_GLM_ATTN_PF_DSA_RANK"))
+            F->attn_pf_dsa_rank = std::max(1, std::min(8, std::atoi(apdr)));
+        if (const char* apr2 = getenv("MAYA_GLM_ATTN_PF_RANK2"))
+            F->attn_pf_rank2 = std::max(1, std::min(8, std::atoi(apr2)));
+        if (const char* apm = getenv("MAYA_GLM_ATTN_PF_MARGIN"))
+            F->attn_pf_margin = std::strtof(apm, nullptr);
+        if (const char* apm2 = getenv("MAYA_GLM_ATTN_PF_MARGIN2"))
+            F->attn_pf_margin2 = std::strtof(apm2, nullptr);
         if (const char* apb = getenv("MAYA_GLM_ATTN_PF_BLOCKS"))
             F->attn_pf_blocks = std::max(1, std::min(128, std::atoi(apb)));
         if (const char* aprs = getenv("MAYA_GLM_ATTN_PF_RESCALE"))
             F->attn_pf_rescale = std::atoi(aprs) != 0;
+        if (const char* apf = getenv("MAYA_GLM_ATTN_PF_FUSED"))
+            F->attn_pf_fused = std::atoi(apf) != 0;
+        if (const char* aphc = getenv("MAYA_GLM_ATTN_PF_HC"))
+            F->attn_pf_hc = std::max(0, std::min(2, std::atoi(aphc)));
+        if (const char* apdg = getenv("MAYA_GLM_ATTN_PF_DIAG"))
+            F->attn_pf_diag = std::atoi(apdg) != 0;
         const int apf_slots = std::max(F->attn_pf_n, F->attn_pf_dsa_n);
         if (apf_slots > 0) {
             F->apf_stage_stride = sstride;
@@ -1378,9 +1392,12 @@ bool Glm5Model::fast_setup(std::string& err) {
             F->scratch_bytes += (size_t) apf_slots * sstride;
             F->md.apf = F->apf_d;
             std::fprintf(stderr, "glm fast: CUDA%d attention-overlapped self-layer prefetch enabled "
-                                 "(kda_n=%d, dsa_n=%d, rank<=%d, blocks=%d, rescale=%d, stage=%.1f MB)\n",
-                         dev_, F->attn_pf_n, F->attn_pf_dsa_n, F->attn_pf_rank, F->attn_pf_blocks,
-                         (int) F->attn_pf_rescale, (double) ((size_t) apf_slots * sstride) / 1e6);
+                                 "(kda_n=%d, dsa_n=%d, rank<=%d/%d, r2<=%d, margin=%.3f/%.3f, blocks=%d, rescale=%d, "
+                                 "fused=%d, hc=%d, stage=%.1f MB)\n",
+                         dev_, F->attn_pf_n, F->attn_pf_dsa_n, F->attn_pf_rank,
+                         F->attn_pf_dsa_rank > 0 ? F->attn_pf_dsa_rank : F->attn_pf_rank, F->attn_pf_rank2,
+                         F->attn_pf_margin, F->attn_pf_margin2, F->attn_pf_blocks, (int) F->attn_pf_rescale,
+                         (int) F->attn_pf_fused, F->attn_pf_hc, (double) ((size_t) apf_slots * sstride) / 1e6);
         }
         // MAYA_GLM_GROUP_EXPERTS (the batched rows' experts, each once for its group: glm_rows.cu): every row of a
         // group routes before the group's experts run, so a row's fetched experts cannot share the 8 slots above (the
@@ -5332,6 +5349,18 @@ void Glm5Model::fast_destroy() {
                          dev_, (unsigned long long) st.stat_layers, (unsigned long long) st.stat_issued,
                          (double) st.stat_issued / toks, (unsigned long long) st.stat_hits,
                          (double) st.stat_hits / toks, acc);
+            if (F->attn_pf_diag) {
+                std::fprintf(stderr, "glm attn-prefetch per-layer CUDA%d:\n", dev_);
+                for (int il = l0_; il < lt_ && il < 64; ++il) {
+                    if (!F->L[(size_t) il].moe) continue;
+                    const unsigned long long iss = st.stat_layer_issued[il];
+                    const unsigned long long hit = st.stat_layer_hits[il];
+                    const double la = iss > 0 ? 100.0 * (double) hit / (double) iss : 0.0;
+                    std::fprintf(stderr, "  L%02d (%s): issued=%llu (%.2f/tok) hits=%llu (%.2f/tok) acc=%.1f%%\n",
+                                 il, F->L[(size_t) il].recr ? "KDA" : "DSA", iss, (double) iss / toks,
+                                 hit, (double) hit / toks, la);
+                }
+            }
         }
         cudaFree(F->apf_d);
     }
@@ -8111,26 +8140,76 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         const int npf_layer = (apf_active && Ly.moe && !Ly.exl3) ? (Ly.recr ? F->attn_pf_n : F->attn_pf_dsa_n) : 0;
         if (npf_layer > 0) {
             const float* nr = F->attn_pf_rescale ? (F->apf_ratios + (size_t) il * (size_t) g.n_embd) : nullptr;
-            const float* px = F->x;
-            if (!Ly.recr) {
-                // Copy F->x (16 KB) so DSA never needs a cross-stream event wait on s before hc_ffn!
-                cudaMemcpyAsync(F->apf_x, F->x, (size_t) g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s);
-                px = F->apf_x;
-            }
-            cudaEventRecord(F->ev_pred2, s);
-            cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
-            gf::attn_pred_router(Ly.router_w, Ly.router_type, px, nr, g.n_embd, g.n_expert, F->plog, F->ps);
-            gf::moe_attn_pf_plan(F->plog, Ly.router_bias, g.n_expert, g.n_exp_used, il, F->md,
-                                 (unsigned long long) F->apf_stage, F->apf_stage_stride, npf_layer, F->attn_pf_rank,
-                                 !Ly.recr, F->ps);
-            if (Ly.recr) cudaEventRecord(F->ev_x_done, F->ps);
-            gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
-            if (!Ly.recr) {
-                gf::moe_attn_pf_mark_done(F->apf_d, F->ps);
+            if (F->attn_pf_fused) {
+                const bool use_hc = F->attn_pf_hc > 0 && Ly.hc_ffn_base != nullptr && Ly.ffn_norm != nullptr && g.hc == 4;
+                if (use_hc) {
+                    // Copy 64 B comb matrix so hc_ffn never races comb even under WDDM scheduling!
+                    cudaMemcpyAsync(F->apf_d->comb_copy, F->comb, 16 * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                } else {
+                    // Copy 16 KB F->x so neither KDA nor DSA ever waits on ev_x_done!
+                    cudaMemcpyAsync(F->apf_x, F->x, (size_t) g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                }
+                cudaEventRecord(F->ev_pred2, s);
+                cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
+                gf::AttnPfFusedArgs fa{};
+                fa.router_w = Ly.router_w;
+                fa.router_type = Ly.router_type;
+                fa.x = F->apf_x;
+                fa.norm_ratio = nr;
+                fa.x_buf = F->apf_x;
+                fa.R_old = Rc;
+                fa.comb = F->apf_d->comb_copy;
+                fa.hc_ffn_fn = Ly.hc_ffn_fn;
+                fa.hc_ffn_scale = Ly.hc_ffn_scale;
+                fa.hc_ffn_base = Ly.hc_ffn_base;
+                fa.ffn_norm = Ly.ffn_norm;
+                fa.norm_eps = g.norm_eps;
+                fa.hc_eps = g.hc_eps;
+                fa.hc_mode = use_hc ? F->attn_pf_hc : 0;
+                fa.n_embd = g.n_embd;
+                fa.n_expert = g.n_expert;
+                fa.k = g.n_exp_used;
+                fa.layer = il;
+                fa.logits_out = F->plog;
+                fa.bias = Ly.router_bias;
+                fa.d = F->md;
+                fa.stage_base = (unsigned long long) F->apf_stage;
+                fa.stage_stride = F->apf_stage_stride;
+                fa.blob_bytes = Ly.blob;
+                fa.max_pf = npf_layer;
+                fa.pf_rank = (!Ly.recr && F->attn_pf_dsa_rank > 0) ? F->attn_pf_dsa_rank : F->attn_pf_rank;
+                fa.pf_rank2 = F->attn_pf_rank2;
+                fa.min_margin = F->attn_pf_margin;
+                fa.min_margin2 = F->attn_pf_margin2;
+                fa.is_dsa = !Ly.recr;
+                gf::moe_attn_pf_fused(fa, F->attn_pf_blocks, F->ps);
+                if (!Ly.recr) {
 #if defined(_WIN32)
-                // Flush WDDM queue on F->ps immediately so DSA prefetch starts at t=0, not 67 us late!
-                if (cudaStreamQuery(F->ps) == cudaErrorNotReady) cudaGetLastError();
+                    if (cudaStreamQuery(F->ps) == cudaErrorNotReady) cudaGetLastError();
 #endif
+                }
+            } else {
+                const float* px = F->x;
+                if (!Ly.recr) {
+                    // Copy F->x (16 KB) so DSA never needs a cross-stream event wait on s before hc_ffn!
+                    cudaMemcpyAsync(F->apf_x, F->x, (size_t) g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                    px = F->apf_x;
+                }
+                cudaEventRecord(F->ev_pred2, s);
+                cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
+                gf::attn_pred_router(Ly.router_w, Ly.router_type, px, nr, g.n_embd, g.n_expert, F->plog, F->ps);
+                gf::moe_attn_pf_plan(F->plog, Ly.router_bias, g.n_expert, g.n_exp_used, il, F->md,
+                                     (unsigned long long) F->apf_stage, F->apf_stage_stride, npf_layer, F->attn_pf_rank,
+                                     !Ly.recr, F->ps);
+                if (Ly.recr) cudaEventRecord(F->ev_x_done, F->ps);
+                gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
+                if (!Ly.recr) {
+                    gf::moe_attn_pf_mark_done(F->apf_d, F->ps);
+#if defined(_WIN32)
+                    // Flush WDDM queue on F->ps immediately so DSA prefetch starts at t=0, not 67 us late!
+                    if (cudaStreamQuery(F->ps) == cudaErrorNotReady) cudaGetLastError();
+#endif
+                }
             }
             if (F->prof_on) F->mark("attn_pf_launch");
         }
@@ -8178,7 +8257,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             gf::MvJob o = {Ly.out.q, F->gated_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type, DI, g.n_embd};
             if (!gf::mv(&o, 1, s)) { err = "glm fast: kda output"; return false; }
             if (F->prof_on) F->mark("kda_out_mv");
-            if (npf_layer > 0) cudaStreamWaitEvent(s, F->ev_x_done, 0);
+            if (npf_layer > 0 && !F->attn_pf_fused) cudaStreamWaitEvent(s, F->ev_x_done, 0);
         } else {
             if (!fast_dsa(il, p, err)) return false;
         }

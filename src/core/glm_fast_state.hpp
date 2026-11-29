@@ -1059,9 +1059,16 @@ struct Glm5Model::FastState {
     // Self-layer attention-overlapped prefetch (MAYA_GLM_ATTN_PF_N=1..3)
     int attn_pf_n = 0;                       // predicted misses prefetched during KDA Attention (0..kAttnPfMax)
     int attn_pf_dsa_n = 0;                   // predicted misses prefetched during DSA Attention (0..kAttnPfMax)
-    int attn_pf_rank = 4;                    // only prefetch misses within top attn_pf_rank predicted experts
+    int attn_pf_rank = 4;                    // only prefetch misses within top attn_pf_rank predicted experts (KDA)
+    int attn_pf_dsa_rank = 0;                // rank limit for DSA layers (0: same as attn_pf_rank)
+    int attn_pf_rank2 = 3;                   // rank limit for adaptive 2nd prefetch when max_pf >= 2
+    float attn_pf_margin = 0.0f;             // min score margin above 9th expert for 1st prefetch
+    float attn_pf_margin2 = 0.0f;            // min score margin above 9th expert for 2nd prefetch
     int attn_pf_blocks = 16;                 // SM blocks for side-stream attention prefetch copy
     bool attn_pf_rescale = true;             // rescale F->x by ffn_norm / attn_norm before router prediction
+    bool attn_pf_fused = false;              // MAYA_GLM_ATTN_PF_FUSED=1: fused persistent router+plan+copy kernel
+    int attn_pf_hc = 0;                      // MAYA_GLM_ATTN_PF_HC=0/1/2: HC residual-stream aware prediction
+    bool attn_pf_diag = false;               // MAYA_GLM_ATTN_PF_DIAG=1: print per-layer accuracy at teardown
     uint8_t* apf_stage = nullptr;            // device [max(attn_pf_n, attn_pf_dsa_n) * apf_stage_stride]
     size_t apf_stage_stride = 0;
     gf::AttnPfState* apf_d = nullptr;        // device AttnPfState
