@@ -1368,7 +1368,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         if (const char* aprs = getenv("MAYA_GLM_ATTN_PF_RESCALE"))
             F->attn_pf_rescale = std::atoi(aprs) != 0;
         if (const char* apf = getenv("MAYA_GLM_ATTN_PF_FUSED"))
-            F->attn_pf_fused = std::max(0, std::min(2, std::atoi(apf)));
+            F->attn_pf_fused = std::max(0, std::min(4, std::atoi(apf)));
         if (const char* aphc = getenv("MAYA_GLM_ATTN_PF_HC"))
             F->attn_pf_hc = std::max(0, std::min(2, std::atoi(aphc)));
         if (const char* apdg = getenv("MAYA_GLM_ATTN_PF_DIAG"))
@@ -1377,6 +1377,38 @@ bool Glm5Model::fast_setup(std::string& err) {
             F->bnd_overlap = std::atoi(bnd_ov) != 0;
         if (const char* sg = getenv("MAYA_GLM_SEG_GRAPH"))
             F->seg_graph = std::atoi(sg) != 0;
+        if (const char* dg = getenv("MAYA_GLM_DSA_GRAPH"))
+            F->dsa_graph = std::atoi(dg) != 0;
+        if (const char* dd = getenv("MAYA_GLM_DEFER_D2D"))
+            F->defer_d2d = std::atoi(dd) != 0;
+        if (const char* gm = getenv("MAYA_GLM_ATTN_PF_GU_MASK"))
+            F->attn_pf_gu_mask = std::strtoull(gm, nullptr, 0);
+        if (const char* gk = getenv("MAYA_GLM_ATTN_PF_GU_KDA")) {
+            if (std::atoi(gk) != 0) {
+                for (int il = l0_; il < lt_ && il < 64; ++il)
+                    if (F->L[(size_t) il].moe && F->L[(size_t) il].recr)
+                        F->attn_pf_gu_mask |= (1ull << il);
+            }
+        }
+        if (const char* gmg = getenv("MAYA_GLM_ATTN_PF_GU_MARGIN"))
+            F->attn_pf_gu_margin = std::max(0.0f, std::strtof(gmg, nullptr));
+        if (const char* gw = getenv("MAYA_GLM_GHOST_WIN"))
+            F->ghost_win = std::max(0, std::atoi(gw));
+        if (const char* gbf = getenv("MAYA_GLM_GHOST_BF"))
+            F->ghost_bf = std::max(0.0f, std::strtof(gbf, nullptr));
+        if (const char* gbs = getenv("MAYA_GLM_GHOST_BS"))
+            F->ghost_bs = std::max(0.0f, std::strtof(gbs, nullptr));
+        if (F->ghost_win > 0)
+            F->evict_tok.assign((size_t) NL * (size_t) g.n_expert, 0ull);
+        if (F->dsa_graph) {
+            if (cudaMalloc((void**) &F->dsa_meta_d, 4 * sizeof(int)) != cudaSuccess ||
+                cudaHostAlloc((void**) &F->dsa_meta_h, 4 * sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+                err = "glm fast: dsa_meta did not allocate";
+                return false;
+            }
+            std::memset(F->dsa_meta_h, 0, 4 * sizeof(int));
+            cudaMemset(F->dsa_meta_d, 0, 4 * sizeof(int));
+        }
         if (const char* sf = getenv("MAYA_GLM_SPLIT_FETCH"))
             F->split_fetch = std::atoi(sf) != 0;
         if (const char* apb = getenv("MAYA_GLM_APF_PLAN_BLOCKS"))
@@ -1482,8 +1514,22 @@ bool Glm5Model::fast_setup(std::string& err) {
         const size_t all_b = (size_t) (g.n_expert + gf::kSpares) * stride_sum / 20 * 23;
         // --expert-cache auto: the budget checked once written, before the prompt path sizes its chunk from it
         pool_check(floor_b, stride_max, all_b);
+        if (getenv("MAYA_GLM_VRAM_AUDIT") != nullptr) {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess)
+                std::fprintf(stderr, "glm vram-audit CUDA%d [before_prefill_setup]: used=%.1f MiB free=%.1f MiB (arena=%.1f scratch=%.1f sc=%.1f state=%.1f dense=%.1f)\n",
+                             dev_, (double)(tot - fr)/1048576.0, (double)fr/1048576.0, (double)F->arena_bytes/1048576.0,
+                             (double)F->scratch_bytes/1048576.0, (double)sc_bytes_/1048576.0, (double)state_bytes_/1048576.0,
+                             (double)w_arena_bytes_/1048576.0);
+        }
         // the batched prompt path: its sizes (it borrows the pool's tail, see below)
         if (!prefill_setup(err)) return false;
+        if (getenv("MAYA_GLM_VRAM_AUDIT") != nullptr) {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess)
+                std::fprintf(stderr, "glm vram-audit CUDA%d [after_prefill_setup]: used=%.1f MiB free=%.1f MiB\n",
+                             dev_, (double)(tot - fr)/1048576.0, (double)fr/1048576.0);
+        }
         // #924 / #1035 (Windows, a discrete Radeon, one GPU): the pinning cap measured now, while the card still has
         // room - searched for once the expert pool fills the card, Windows' refusal left the device unusable (the
         // warmed tables' upload then failed).  Probed up to what the RAM tier could take (the free RAM less the
@@ -5401,6 +5447,8 @@ void Glm5Model::fast_destroy() {
     if (F->apf_stage) cudaFree(F->apf_stage);
     if (F->apf_x) cudaFree(F->apf_x);
     if (F->apf_ratios) cudaFree(F->apf_ratios);
+    if (F->dsa_meta_d) cudaFree(F->dsa_meta_d);
+    if (F->dsa_meta_h) cudaFreeHost(F->dsa_meta_h);
     if (F->dev_routes_h) cudaFreeHost(F->dev_routes_h);
     if (F->dev_routes_d) cudaFree(F->dev_routes_d);
     if (F->spec_live_h) cudaFreeHost(F->spec_live_h);   // (MAYA_GLM_SPEC_CANCEL)
@@ -6778,6 +6826,7 @@ bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
     // Zero-fence device route accounting (copied alongside argmax in fast_token, or copied now if pending)
     if (F->dev_route_on && F->dev_route_pending) {
         F->dev_route_pending = false;
+        ++F->tok_step;
         const int K = g.n_exp_used;
         for (int il = l0_; il < lt_; ++il) {
             if (!F->L[(size_t) il].moe) continue;
@@ -6811,6 +6860,14 @@ bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
                     const float rw = F->ema_rank_w ? (1.35f - 0.10f * (float) i) : 1.0f;
                     F->ema_fast[(size_t) key] += rw;
                     F->ema_slow[(size_t) key] += rw;
+                    if (F->ghost_win > 0 && ((fetch >> i) & 1u) != 0u && !F->evict_tok.empty()) {
+                        const uint64_t et = F->evict_tok[(size_t) key];
+                        if (et > 0 && F->tok_step > et && (F->tok_step - et) <= (uint64_t) F->ghost_win) {
+                            const float sc_g = 1.0f - 0.5f * (float) (F->tok_step - et) / (float) F->ghost_win;
+                            F->ema_fast[(size_t) key] += F->ghost_bf * sc_g;
+                            F->ema_slow[(size_t) key] += F->ghost_bs * sc_g;
+                        }
+                    }
                 }
                 if (++F->usage[(size_t) key] >= (1u << 30))
                     for (auto& u : F->usage) u >>= 1;
@@ -6827,6 +6884,7 @@ bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
                             P.key[(size_t) s] >= 0 && P.key[(size_t) s] != e) {
                             const int old_key = il * g.n_expert + P.key[(size_t) s];
                             if (F->slot_of[(size_t) old_key] == s) F->slot_of[(size_t) old_key] = -1;
+                            if (F->ghost_win > 0 && !F->evict_tok.empty()) F->evict_tok[(size_t) old_key] = F->tok_step;
                             ++P.evictions;
                         }
                         P.st[(size_t) s] = FastState::kResident;
@@ -7694,7 +7752,7 @@ static void fast_dump(cudaStream_t s, const std::string& name, const float* dev,
 
 // ---------------------------------------------------------------- the forward
 // ---- one DSA (MLA + indexer) mixer: F->x / F->xq -> F->mixer at position p (the trunk's DSA layers and the NextN block)
-bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
+bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err, bool graph_mode, int dsa_bucket) {
     if (g_.arch == GlmArch::GlmDsa) return fast_dsa_glm(il, p, err);   // glm-dsa B4.6 (glm_dsa_mixer.cu)
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
@@ -7735,12 +7793,13 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
     d.kpool = g.idx_kpool;
     d.ring = ik_ring_;
     d.p = (int) p;
+    d.p_dev = (graph_mode && F->dsa_meta_d != nullptr) ? F->dsa_meta_d : nullptr;
     d.eps = g.norm_eps;
     gf::dsa_prep(d, s);
     if (F->prof_on) F->mark("dsa_prep");
     // every pool selected (a context of at most idx_top_k positions): no scores, so no indexer query either
     const int pool_done = (int) ((p + 1) / g.idx_kpool);
-    const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();
+    const bool all = graph_mode ? (dsa_bucket == 0) : (pool_done <= g.top_pools_max() && gf::dsa_select_all_on());
     gf::MvJob j2[2];
     j2[0] = {Ly.q_b.q, F->qr_q, F->qr, F->q, nullptr, 1.0f, Ly.q_b.type, g.q_lora, g.n_head * g.qk_nope};
     j2[1] = Ly.idx_q_b_x.q != nullptr
@@ -7755,23 +7814,41 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
         fast_dump(s, "dsa_q-" + std::to_string(il), F->q, (int64_t) g.n_head * g.qk_nope);
         fast_dump(s, "dsa_iq-" + std::to_string(il), F->iq, (int64_t) g.idx_heads * g.idx_key);
     }
-    if (pool_done > 0 && !all) {
-        gf::dsa_score(F->iq, state_ + dsa_pool_[(size_t) il], F->iw, g.idx_key, g.idx_heads, pool_done,
-                      F->score, s, true);
-        if (F->prof_on) F->mark("dsa_score");
+    if (graph_mode && F->dsa_meta_d != nullptr) {
+        if (!all && dsa_bucket > 0) {
+            gf::dsa_score_dev(F->iq, state_ + dsa_pool_[(size_t) il], F->iw, g.idx_key, g.idx_heads, dsa_bucket,
+                              F->dsa_meta_d + 1, F->score, s);
+            if (F->prof_on) F->mark("dsa_score");
+        }
+        const int n_sel_max = g.n_sel_max();
+        if (all) gf::dsa_select_all_dev(F->dsa_meta_d, g.idx_kpool, n_sel_max, F->cells, s);
+        else gf::dsa_select_dev(F->score, F->dsa_meta_d, g.idx_kpool, g.top_pools_max(), g.idx_select_tail ? 1 : 0,
+                                F->cells, s);
+        if (F->prof_on) F->mark("dsa_select");
+        const int* cells = kv_attend_cells_dev(kv_, il, lat, F->cells, n_sel_max, F->dsa_meta_d + 2, F->slot_cells, s);
+        if (F->prof_on && cells != F->cells) F->mark("kv_resolve");
+        const gf::MlaMarks mla_marks = {[](void* f, const char* nm) { static_cast<FastState*>(f)->mark(nm); }, F};
+        gf::mla(F->q, Ly.k_b, Ly.v_b, lat, cells, n_sel_max, g.n_head, g.qk_nope, g.kv_lora, g.v_head, F->attn_q, s,
+                lat_q8_, F->prof_on ? &mla_marks : nullptr, true, F->dsa_meta_d + 2);
+    } else {
+        if (pool_done > 0 && !all) {
+            gf::dsa_score(F->iq, state_ + dsa_pool_[(size_t) il], F->iw, g.idx_key, g.idx_heads, pool_done,
+                          F->score, s, true);
+            if (F->prof_on) F->mark("dsa_score");
+        }
+        const int top_pools = std::min(g.top_pools_max(), pool_done);
+        const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
+        if (all) gf::dsa_select_all(pool_done, g.idx_kpool, n_sel, (int) p, F->cells, s);
+        else gf::dsa_select(F->score, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, F->cells, s);
+        if (F->prof_on) F->mark("dsa_select");
+        // KV streaming: the selected blocks into VRAM slots, the attention reading the selection in slot rows
+        const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
+        if (F->prof_on && cells != F->cells) F->mark("kv_resolve");
+        // (with the profiler on, mla() marks its own steps)
+        const gf::MlaMarks mla_marks = {[](void* f, const char* nm) { static_cast<FastState*>(f)->mark(nm); }, F};
+        gf::mla(F->q, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head, F->attn_q, s, lat_q8_,
+                F->prof_on ? &mla_marks : nullptr, true);
     }
-    const int top_pools = std::min(g.top_pools_max(), pool_done);
-    const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
-    if (all) gf::dsa_select_all(pool_done, g.idx_kpool, n_sel, (int) p, F->cells, s);
-    else gf::dsa_select(F->score, pool_done, g.idx_kpool, top_pools, n_sel, (int) p, F->cells, s);
-    if (F->prof_on) F->mark("dsa_select");
-    // KV streaming: the selected blocks into VRAM slots, the attention reading the selection in slot rows
-    const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
-    if (F->prof_on && cells != F->cells) F->mark("kv_resolve");
-    // (with the profiler on, mla() marks its own steps)
-    const gf::MlaMarks mla_marks = {[](void* f, const char* nm) { static_cast<FastState*>(f)->mark(nm); }, F};
-    gf::mla(F->q, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head, F->attn_q, s, lat_q8_,
-            F->prof_on ? &mla_marks : nullptr, true);
     gf::MvJob o = {Ly.out.q, F->attn_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type,
                    g.n_head * g.v_head, g.n_embd};
     if (!gf::mv(&o, 1, s)) { err = "glm fast: dsa output"; return false; }
@@ -7870,17 +7947,18 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         if (md.resident_copy_done == nullptr) {
             cudaEventRecord(F->ev_pred, s);
             cudaStreamWaitEvent(F->ps, F->ev_pred, 0);
+            const bool dsa_in_graph = F->in_seg_capture && F->dsa_graph;
             if (do_split) {
                 // Component-wise fetch: transfer Gate+Up [0, down_off) first so moe_gate_up(phase 2) overlaps with Down!
                 gf::moe_fetch_range(md, g.n_exp_used, 0, Ly.down_off, F->ps);
-                if (!Ly.recr && md.apf != nullptr && F->attn_pf_dsa_n > 0)
+                if (!Ly.recr && !dsa_in_graph && md.apf != nullptr && F->attn_pf_dsa_n > 0)
                     gf::moe_attn_pf_wait_dsa(md.apf, F->ps);
                 cudaEventRecord(F->ev_pf2, F->ps);
                 gf::moe_fetch_range(md, g.n_exp_used, Ly.down_off, Ly.blob, F->ps);
                 cudaEventRecord(F->ev_pf, F->ps);
             } else {
                 gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ps);
-                if (!Ly.recr && md.apf != nullptr && F->attn_pf_dsa_n > 0)
+                if (!Ly.recr && !dsa_in_graph && md.apf != nullptr && F->attn_pf_dsa_n > 0)
                     gf::moe_attn_pf_wait_dsa(md.apf, F->ps);
                 cudaEventRecord(F->ev_pf, F->ps);
             }
@@ -7930,8 +8008,10 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
             gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
             if (F->prof_on) F->mark("moe_down_fetch");
         }
-        if (md.resident_copy_done == nullptr && md.apf != nullptr)
-            cudaStreamWaitEvent(s, F->ev_d2d, 0);
+        if (md.resident_copy_done == nullptr && md.apf != nullptr) {
+            if (F->defer_d2d && F->in_seg_capture) F->d2d_pending = true;
+            else cudaStreamWaitEvent(s, F->ev_d2d, 0);
+        }
         if (cpu_wait && md.cpu_seq != nullptr) {
             gf::moe_cpu_wait(md, g.n_embd, F->ffn, s);
             if (F->prof_on) F->mark("moe_cpu_wait");
@@ -8229,7 +8309,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                             F->max_pf == 0 && F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
                             F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_ &&
                             F->apf_d != nullptr && F->apf_stage != nullptr;
-    const auto run_layer = [&](int il) -> bool {
+    F->d2d_pending = false;
+    const auto run_layer = [&](int il, bool in_seg_capture = false, int seg_dsa_bucket = -1) -> bool {
         const auto& Ly = F->L[(size_t) il];
         const bool pf_in = pf_pending;
         const bool pf_out = graph_prefetch && Ly.moe && il + 1 < l1_ && F->L[(size_t) il + 1].moe;
@@ -8269,11 +8350,14 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         // Self-layer attention-overlapped prefetch: fork IMMEDIATELY after hc_attn(il) onto high-priority F->ps
         // so attn_pred_router + moe_attn_pf_plan + moe_attn_pf_copy ALL run concurrently with Attention!
         const int npf_layer = (apf_active && Ly.moe && !Ly.exl3) ? (Ly.recr ? F->attn_pf_n : F->attn_pf_dsa_n) : 0;
+        if (F->d2d_pending && (npf_layer > 0 || !in_seg_capture)) {
+            cudaStreamWaitEvent(s, F->ev_d2d, 0);
+            F->d2d_pending = false;
+        }
         if (npf_layer > 0) {
             const float* nr = F->attn_pf_rescale ? (F->apf_ratios + (size_t) il * (size_t) g.n_embd) : nullptr;
+            const bool dsa_in_seg = (!Ly.recr && in_seg_capture);
             if (F->attn_pf_fused >= 2) {
-                // Barrier-free split mode: run 36-block HC=2 + Router + Plan uncontested on stream s (~10 us on 170 free SMs),
-                // then fork zero-barrier moe_attn_pf_copy onto high-priority F->ps so mv_kernel_t NEVER stalls a grid barrier!
                 const bool use_hc = F->attn_pf_hc > 0 && Ly.hc_ffn_base != nullptr && Ly.ffn_norm != nullptr && g.hc == 4;
                 gf::AttnPfFusedArgs fa{};
                 fa.router_w = Ly.router_w;
@@ -8300,22 +8384,56 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 fa.stage_base = (unsigned long long) F->apf_stage;
                 fa.stage_stride = F->apf_stage_stride;
                 fa.blob_bytes = Ly.blob;
+                fa.down_off = Ly.down_off;
                 fa.max_pf = npf_layer;
                 fa.pf_rank = (!Ly.recr && F->attn_pf_dsa_rank > 0) ? F->attn_pf_dsa_rank : F->attn_pf_rank;
                 fa.pf_rank2 = F->attn_pf_rank2;
                 fa.min_margin = F->attn_pf_margin;
                 fa.min_margin2 = F->attn_pf_margin2;
-                fa.is_dsa = !Ly.recr;
-                gf::moe_attn_pf_hc_plan(fa, F->apf_plan_blocks, s);
-                cudaEventRecord(F->ev_pred2, s);
+                fa.is_dsa = !Ly.recr && !dsa_in_seg;
+                fa.force_gu_only = (il < 64) && (((F->attn_pf_gu_mask >> il) & 1ull) != 0ull);
+                fa.gu_margin = Ly.recr ? F->attn_pf_gu_margin : 0.0f;
+                if (F->attn_pf_fused >= 4) {
+                    // Barrier-free ALL-ASYNC mode: 64B comb copy on s, then zero-barrier hc_x + router + plan + copy on F->ps!
+                    if (use_hc) {
+                        cudaMemcpyAsync(F->apf_d->comb_copy, F->comb, 16 * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                        fa.comb = F->apf_d->comb_copy;
+                    } else {
+                        cudaMemcpyAsync(F->apf_x, F->x, (size_t) g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                        fa.x = F->apf_x;
+                    }
+                    cudaEventRecord(F->ev_pred2, s);
 #if defined(_WIN32)
-                if (!Ly.recr) {
-                    if (cudaStreamQuery(s) == cudaErrorNotReady) cudaGetLastError();
-                }
+                    if (!Ly.recr && !dsa_in_seg) {
+                        if (cudaStreamQuery(s) == cudaErrorNotReady) cudaGetLastError();
+                    }
 #endif
-                cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
-                gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
-                if (!Ly.recr) {
+                    cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
+                    gf::moe_attn_pf_hc_plan_nobar(fa, F->ps);
+                    gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
+                } else if (F->attn_pf_fused == 3) {
+                    // Barrier-free 3-kernel plan on s, then barrier-free copy on F->ps!
+                    gf::moe_attn_pf_hc_plan_nobar(fa, s);
+                    cudaEventRecord(F->ev_pred2, s);
+#if defined(_WIN32)
+                    if (!Ly.recr && !dsa_in_seg) {
+                        if (cudaStreamQuery(s) == cudaErrorNotReady) cudaGetLastError();
+                    }
+#endif
+                    cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
+                    gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
+                } else {
+                    gf::moe_attn_pf_hc_plan(fa, F->apf_plan_blocks, s);
+                    cudaEventRecord(F->ev_pred2, s);
+#if defined(_WIN32)
+                    if (!Ly.recr && !dsa_in_seg) {
+                        if (cudaStreamQuery(s) == cudaErrorNotReady) cudaGetLastError();
+                    }
+#endif
+                    cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
+                    gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
+                }
+                if (!Ly.recr && !dsa_in_seg) {
                     gf::moe_attn_pf_mark_done(F->apf_d, F->ps);
 #if defined(_WIN32)
                     if (cudaStreamQuery(F->ps) == cudaErrorNotReady) cudaGetLastError();
@@ -8440,7 +8558,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (F->prof_on) F->mark("kda_out_mv");
             if (npf_layer > 0 && !F->attn_pf_fused) cudaStreamWaitEvent(s, F->ev_x_done, 0);
         } else {
-            if (!fast_dsa(il, p, err)) return false;
+            if (!fast_dsa(il, p, err, in_seg_capture, seg_dsa_bucket)) return false;
         }
         if (tp_on()) tp_all_reduce(F->mixer, s);   // tensor parallel: the members' mixer parts, summed (glm_tp.cu)
 
@@ -8494,7 +8612,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (dumps) fast_dump(s, "ffn_out-" + std::to_string(il), F->ffn, g.n_embd);
             return true;
         };
-        if (graphs && !Ly.recr && dsa_ffn_graphs) {
+        if (graphs && !Ly.recr && dsa_ffn_graphs && !in_seg_capture) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
@@ -8536,16 +8654,32 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             gf::skip_gate(F->win.from, F->win.pipe_t, F->win.skip_d, s);
         // the speculative pass of the two-half decode (MAYA_GLM_SPEC_CANCEL): was its draft found wrong meanwhile
         if (F->spec_gate) gf::skip_gate(F->spec_live_h, 0, F->spec_skip_d, s);
-        // MAYA_GLM_SEG_GRAPH=1: capture contiguous KDA / Dense triplets in a single CUDA graph (45 -> 23 launches/tok)
-        if (F->seg_graph && graphs && Ly.recr && !dumps && F->win.pipe_t < 0 && !F->spec_gate && !defer) {
+        // MAYA_GLM_SEG_GRAPH=1 (+ MAYA_GLM_DSA_GRAPH=1): capture contiguous Dense triplet + ENTIRE 42-layer MoE trunk (KDA+DSA) in 2 graphs!
+        const bool can_dsa_seg = F->dsa_graph && F->dsa_graph_warmed && F->dsa_meta_d != nullptr && g.arch != GlmArch::GlmDsa && il >= g.dense_lead;
+        if (F->seg_graph && graphs && (Ly.recr || can_dsa_seg) && !dumps && F->win.pipe_t < 0 && !F->spec_gate && !defer) {
             int il1 = il + 1;
             const bool is_dense_seg = (il < g.dense_lead);
-            while (il1 < l1_ && F->L[(size_t) il1].recr && ((il1 < g.dense_lead) == is_dense_seg)) ++il1;
+            int dsa_bucket = -1;
+            if (can_dsa_seg) {
+                il1 = l1_;
+                const int pool_done = (int) ((p + 1) / g.idx_kpool);
+                const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();
+                const int top_pools = std::min(g.top_pools_max(), pool_done);
+                const int n_sel = g.idx_kpool * top_pools + (g.idx_select_tail ? g.idx_kpool - 1 : 0);
+                F->dsa_meta_h[0] = (int) p;
+                F->dsa_meta_h[1] = pool_done;
+                F->dsa_meta_h[2] = n_sel;
+                F->dsa_meta_h[3] = 0;
+                cudaMemcpyAsync(F->dsa_meta_d, F->dsa_meta_h, 4 * sizeof(int), cudaMemcpyHostToDevice, s);
+                dsa_bucket = all ? 0 : (((pool_done + 127) / 128) * 128);
+            } else {
+                while (il1 < l1_ && F->L[(size_t) il1].recr && ((il1 < g.dense_lead) == is_dense_seg)) ++il1;
+            }
             if (il1 - il > 1) {
                 bool replayed = false;
                 float *const rc0 = Rc, *const ro0 = Ro;
                 const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc, Ro, F->all_resident, F->win.pipe_t, ablating(),
-                                                    key_pm, key_mw, key_mf};
+                                                    key_pm, key_mw, key_mf, dsa_bucket};
                 uint64_t seg_reqs = 0;
                 bool has_dev_moe = false;
                 for (int j = il; j < il1; ++j) {
@@ -8556,8 +8690,14 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                     }
                 }
                 const auto seg_body = [&]() -> bool {
+                    F->in_seg_capture = true;
                     for (int j = il; j < il1; ++j)
-                        if (!run_layer(j)) return false;
+                        if (!run_layer(j, can_dsa_seg, dsa_bucket)) { F->in_seg_capture = false; return false; }
+                    if (F->d2d_pending) {
+                        cudaStreamWaitEvent(s, F->ev_d2d, 0);
+                        F->d2d_pending = false;
+                    }
+                    F->in_seg_capture = false;
                     return true;
                 };
                 if (!F->kda_graphs.enqueue(200 + il, key, s, F->expected, seg_reqs, seg_body, replayed, err)) {
@@ -8565,6 +8705,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                     Rc = rc0;
                     Ro = ro0;
                     pf_pending = pf_in;
+                    F->d2d_pending = false;
                     if (!seg_body()) return false;
                 }
                 if (replayed) {
@@ -8604,6 +8745,11 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         // few (glmfast::submit_queued; never inside a capture: enqueue ended it)
         if (const int fe = glmfast::submit_every(); fe > 0 && (il - l0_) % fe == 0) glmfast::submit_queued(s);
     }
+    if (F->d2d_pending) {
+        cudaStreamWaitEvent(s, F->ev_d2d, 0);
+        F->d2d_pending = false;
+    }
+    if (F->dsa_graph && !F->dsa_graph_warmed) F->dsa_graph_warmed = true;
     // the last layer's write half: R (in the OTHER buffer) = post x ffn + comb . R
     ablate(F->ffn, 1, s);   // (--ablate: the part's last FFN write)
     gf::hc_post(F->ffn, Rc, F->post, F->comb, g.n_embd, Ro, s);

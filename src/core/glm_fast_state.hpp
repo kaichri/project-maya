@@ -1091,6 +1091,20 @@ struct Glm5Model::FastState {
     bool bnd_overlap = false;                // MAYA_GLM_BND_OVERLAP=1: hide fast_boundary behind Dense L0..2
     bool bnd_deferred = false;               // true when current token deferred fast_boundary past embed+L0..2
     bool seg_graph = false;                  // MAYA_GLM_SEG_GRAPH=1: capture contiguous KDA/dense triplets in 1 graph
+    bool dsa_graph = false;                  // MAYA_GLM_DSA_GRAPH=1: capture DSA layers inside contiguous segment graph!
+    bool dsa_graph_warmed = false;           // true after first un-graphed token warms mla scratch/part/attributes
+    bool in_seg_capture = false;             // true while executing inside a multi-layer segment graph body
+    bool defer_d2d = false;                  // MAYA_GLM_DEFER_D2D=1: defer ev_d2d wait past hc_ffn + hc_attn
+    bool d2d_pending = false;                // runtime flag: F->ev_d2d recorded and not yet joined on s
+    uint64_t attn_pf_gu_mask = 0;            // bitmask of layers using Gate+Up-only APF
+    float attn_pf_gu_margin = 0.0f;          // dynamic margin threshold below which KDA APF downgrades to Gate+Up-only
+    int* dsa_meta_d = nullptr;               // device [4] = {pos, pool_done, n_sel, 0} for DSA graph capture
+    int* dsa_meta_h = nullptr;               // pinned host [4]
+    int ghost_win = 0;                       // MAYA_GLM_GHOST_WIN: eviction-age ghost boost window (0: off)
+    float ghost_bf = 0.6f;                   // ghost fast-EMA boost
+    float ghost_bs = 0.3f;                   // ghost slow-EMA boost
+    std::vector<uint64_t> evict_tok;         // [n_layers * n_expert] token index when expert was last evicted
+    uint64_t tok_step = 0;                   // monotonic token counter for ghost window
     bool split_fetch = false;                // MAYA_GLM_SPLIT_FETCH=1: fetch gate+up first, overlap moe_gate_up(p2) with down fetch
     bool soft_uncond = false;                // MAYA_GLM_SOFT_UNCOND=1: unconditional soft-victim admission
     int apf_plan_blocks = 36;                // MAYA_GLM_APF_PLAN_BLOCKS: blocks for barrier-free moe_attn_pf_hc_plan (36/72/144)
@@ -1210,6 +1224,13 @@ inline const int* kv_attend_cells(const Glm5Model::KvStream* K, int il, uint16_t
     if (!kv_streamed(K, il)) return cells;
     gf::glm_kv_resolve(K->map[(size_t) il], K->host[(size_t) il], (uint8_t*) lat, K->row_bytes, K->page, cells, n_sel,
                        slot_cells, s);
+    return slot_cells;
+}
+inline const int* kv_attend_cells_dev(const Glm5Model::KvStream* K, int il, uint16_t* lat, const int* cells,
+                                      int n_sel_max, const int* n_sel_dev, int* slot_cells, cudaStream_t s) {
+    if (!kv_streamed(K, il)) return cells;
+    gf::glm_kv_resolve_dev(K->map[(size_t) il], K->host[(size_t) il], (uint8_t*) lat, K->row_bytes, K->page, cells,
+                           n_sel_max, n_sel_dev, slot_cells, s);
     return slot_cells;
 }
 

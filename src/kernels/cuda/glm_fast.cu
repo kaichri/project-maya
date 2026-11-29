@@ -3036,17 +3036,18 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT 
         }
         return;
     }
+    const int p = a.p_dev ? *a.p_dev : a.p;
     if (blockIdx.x == 1) {
         float v = tid < a.kv_lora ? a.kv_raw[tid] : 0.0f;
         const float ss = block_sum(v * v, sred);
         const float inv = rsqrtf(ss / (float) a.kv_lora + a.eps);
         if (tid < a.kv_lora) {   // (kv_lora % 32 == 0: whole warps)
             const float y = v * inv * a.kv_norm[tid];
-            if (a.lat != nullptr) lat_put(a.lat, a.p, y, a.lat_q8, a.kv_lora, tid);
+            if (a.lat != nullptr) lat_put(a.lat, p, y, a.lat_q8, a.kv_lora, tid);
             if (a.lat_host != nullptr) {   // KV streaming: the host copy, and the block's VRAM slot when it is resident
-                lat_put(a.lat_host, a.p, y, a.lat_q8, a.kv_lora, tid);
-                const int sl = a.lat_table[a.p / a.lat_page];
-                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + a.p % a.lat_page, y, a.lat_q8, a.kv_lora, tid);
+                lat_put(a.lat_host, p, y, a.lat_q8, a.kv_lora, tid);
+                const int sl = a.lat_table[p / a.lat_page];
+                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + p % a.lat_page, y, a.lat_q8, a.kv_lora, tid);
             }
         }
         return;
@@ -3059,13 +3060,13 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT 
     const float mu = s1 / (float) K;
     const float inv = rsqrtf(s2 / (float) K - mu * mu + a.eps);
     if (tid < K) {
-        a.ik_cache[(size_t) K * (a.p % a.ring) + tid] = (v - mu) * inv * a.k_norm_w[tid] + a.k_norm_b[tid];
-        a.ig_cache[(size_t) K * (a.p % a.ring) + tid] = a.ig_raw[tid];
+        a.ik_cache[(size_t) K * (p % a.ring) + tid] = (v - mu) * inv * a.k_norm_w[tid] + a.k_norm_b[tid];
+        a.ig_cache[(size_t) K * (p % a.ring) + tid] = a.ig_raw[tid];
     }
-    if ((a.p + 1) % a.kpool != 0) return;
+    if ((p + 1) % a.kpool != 0) return;
     __syncthreads();
     __threadfence_block();
-    const int pi = (a.p + 1) / a.kpool - 1;
+    const int pi = (p + 1) / a.kpool - 1;
     if (tid < K) {
         float lg[16];
         float mx = -INFINITY;
@@ -3092,6 +3093,13 @@ __global__ void __launch_bounds__(256) dsa_score_kernel(const float* __restrict_
                                                         const float* __restrict__ iw, int key_dim, int idx_heads,
                                                         int n_pools, float* __restrict__ score) {
     dsa_score_block(iq, pooled, iw, key_dim, idx_heads, n_pools, score);
+}
+__global__ void __launch_bounds__(256) dsa_score_dev_kernel(const float* __restrict__ iq, const float* __restrict__ pooled,
+                                                            const float* __restrict__ iw, int key_dim, int idx_heads,
+                                                            const int* __restrict__ n_pools_dev, float* __restrict__ score) {
+    const int np = *n_pools_dev;
+    if ((int) blockIdx.x * (int) (blockDim.x >> 5) >= np) return;
+    dsa_score_block(iq, pooled, iw, key_dim, idx_heads, np, score);
 }
 // dsa_score of several rows (different sequences) in one launch: blockIdx.y the row, its blocks dsa_score_kernel's (a
 // row's blocks past its own (n_pools + 7) / 8 return at once)
@@ -3182,6 +3190,16 @@ __device__ __forceinline__ void dsa_select_block(const float* __restrict__ score
                                                  int n_sel, int pos, int* __restrict__ cells);
 __global__ void __launch_bounds__(1024) dsa_select_kernel(const float* __restrict__ score, int n_vis, int kpool,
                                                           int top_pools, int n_sel, int pos, int* __restrict__ cells) {
+    dsa_select_block(score, n_vis, kpool, top_pools, n_sel, pos, cells);
+}
+__global__ void __launch_bounds__(1024) dsa_select_dev_kernel(const float* __restrict__ score, const int* __restrict__ meta,
+                                                              int kpool, int top_pools_max, int select_tail,
+                                                              int* __restrict__ cells) {
+    const int pos = meta[0];
+    const int n_vis = meta[1];
+    const int n_sel = meta[2];
+    const int top_pools = n_vis < top_pools_max ? n_vis : top_pools_max;
+    (void) select_tail;
     dsa_select_block(score, n_vis, kpool, top_pools, n_sel, pos, cells);
 }
 // dsa_select of several rows (different sequences) in one launch: a block a row, each dsa_select_kernel's own code
@@ -3618,6 +3636,7 @@ __host__ __device__ __forceinline__ int mla_cblk(int n_sel) {
 // cells too (tokens of different sequences: lat[tk] set), else the launch's lat and cells + tk * c_stride
 struct MlaToks {
     int n_sel[kMlaTokMax];
+    const int* n_sel_dev;
     const uint16_t* lat[kMlaTokMax];
     const int* cells[kMlaTokMax];
 };
@@ -3634,7 +3653,7 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
     uint16_t* sP = (uint16_t*) (sS + 4 * 16 * MLA_CHUNK);   // exp-weights' high / low parts: 2 x 16 x MLA_PROW
     __shared__ int s_cell[MLA_CHUNK];
     __shared__ float s_m[16], s_l[16], s_a[16];
-    const int tk = blockIdx.z, n_sel = nt.n_sel[tk], cblk = mla_cblk(n_sel);
+    const int tk = blockIdx.z, n_sel = nt.n_sel_dev ? *nt.n_sel_dev : nt.n_sel[tk], cblk = mla_cblk(n_sel);
     const int c_begin = blockIdx.x * cblk;
     if (c_begin >= n_sel) return;
     const int c_end = min(n_sel, c_begin + cblk);
@@ -3845,7 +3864,8 @@ __global__ void __launch_bounds__(128) mla_combine_wide_kernel(const float* __re
     __shared__ float s_w[MLA_NC];
     __shared__ float s_red[4];
     const int h = blockIdx.x, tk = blockIdx.z, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int n_chunks = (nt.n_sel[tk] + mla_cblk(nt.n_sel[tk]) - 1) / mla_cblk(nt.n_sel[tk]);
+    const int ns = nt.n_sel_dev ? *nt.n_sel_dev : nt.n_sel[tk];
+    const int n_chunks = (ns + mla_cblk(ns) - 1) / mla_cblk(ns);
     const size_t st = (size_t) n_head * (kv_lora + 2);
     const float* ph = part + (size_t) tk * MLA_NC * st + (size_t) h * (kv_lora + 2);
     float M = -INFINITY;
@@ -4249,6 +4269,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             if (a.d.apf != nullptr) {
                 a.d.apf->layer = -1;
                 a.d.apf->phase2_mask = 0u;
+                a.d.apf->gu_hit_mask = 0u;
                 for (int i = 0; i < 8; ++i) a.d.apf->d2d_src[i] = 0ull;
             }
             for (int i = 0; i < a.k; ++i) {
@@ -4558,12 +4579,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         // into apf_stage[p] during Attention, skip its PCIe fetch and either D2D-promote (5.7 us) or read in place.
         if (a.d.apf != nullptr) {
             int apf_n = 0;
+            int apf_gu_only = 0;
             int apf_id[kAttnPfMax];
             unsigned long long apf_dst[kAttnPfMax];
             const volatile AttnPfState* vapf = a.d.apf;
             if (vapf->layer == a.layer) {
                 __threadfence();
                 apf_n = vapf->n;
+                apf_gu_only = vapf->gu_only;
                 if (apf_n > kAttnPfMax) apf_n = kAttnPfMax;
                 for (int p = 0; p < apf_n; ++p) {
                     apf_id[p] = vapf->ids[p];
@@ -4572,6 +4595,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 a.d.apf->layer = -1;
             }
             unsigned int p2_mask = 0u;
+            unsigned int gu_hit_mask = 0u;
             unsigned int apf_hit_cnt = 0u;
             for (int i = 0; i < 8; ++i) {
                 a.d.apf->d2d_src[i] = 0ull;
@@ -4585,18 +4609,28 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         if (apf_id[p] == s_ids[i]) { hit_p = p; break; }
                     }
                     if (hit_p >= 0) {
-                        s_fsrc[i] = 0ull;
                         ++apf_hit_cnt;
-                        if ((promo >> i) & 1u) {
+                        if (apf_gu_only) {
+                            // Gate+Up [0, down_off) is already staged in apf_dst[hit_p]!
+                            // Keep s_fsrc[i] non-zero so moe_fetch_range(down_off, blob) fetches Down directly
+                            // into s_plan[i] + down_off, while moe_fetch_range(0, down_off) skips via gu_hit_mask!
+                            gu_hit_mask |= (1u << i);
                             a.d.apf->d2d_src[i] = apf_dst[hit_p];
-                            a.d.apf->d2d_dst[i] = s_plan[i];
+                            a.d.apf->d2d_dst[i] = ((promo >> i) & 1u) ? s_plan[i] : 0ull;
+                        } else {
+                            s_fsrc[i] = 0ull;
+                            if ((promo >> i) & 1u) {
+                                a.d.apf->d2d_src[i] = apf_dst[hit_p];
+                                a.d.apf->d2d_dst[i] = s_plan[i];
+                            }
+                            // Compute directly from apf_dst[hit_p] so deferred D2D promote runs after ev_pf!
+                            s_plan[i] = apf_dst[hit_p];
                         }
-                        // Compute directly from apf_dst[hit_p] so deferred D2D promote runs after ev_pf!
-                        s_plan[i] = apf_dst[hit_p];
                     }
                 }
             }
             a.d.apf->phase2_mask = p2_mask;
+            a.d.apf->gu_hit_mask = gu_hit_mask;
             if (apf_hit_cnt > 0u) {
                 a.d.apf->stat_hits += apf_hit_cnt;
                 if (a.layer >= 0 && a.layer < 64) a.d.apf->stat_layer_hits[a.layer] += apf_hit_cnt;
@@ -5301,10 +5335,11 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
 
 __global__ void __launch_bounds__(256) moe_attn_pf_copy_kernel(const AttnPfState* apf, size_t n16) {
     const int n = apf->n;
+    const size_t lim = (apf->gu_only != 0 && apf->gu_n16 > 0 && apf->gu_n16 < n16) ? apf->gu_n16 : n16;
     for (int i = 0; i < n; ++i) {
         const uint4* __restrict__ s = (const uint4*) apf->src[i];
         uint4* __restrict__ t = (uint4*) apf->dst[i];
-        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
+        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < lim; j += (size_t) gridDim.x * blockDim.x)
             t[j] = s[j];
     }
 }
@@ -5328,12 +5363,16 @@ __global__ void moe_attn_pf_wait_dsa_kernel(AttnPfState* apf) {
 }
 
 __global__ void __launch_bounds__(256) moe_attn_pf_d2d_kernel(const AttnPfState* apf, int k, size_t n16) {
+    const unsigned int gu_m = apf->gu_hit_mask;
+    const size_t gu_lim = (apf->gu_n16 > 0 && apf->gu_n16 < n16) ? apf->gu_n16 : n16;
     for (int i = 0; i < k; ++i) {
         const unsigned long long src = apf->d2d_src[i];
-        if (src == 0ull) continue;
+        const unsigned long long dst = apf->d2d_dst[i];
+        if (src == 0ull || dst == 0ull) continue;
+        const size_t lim = ((gu_m >> i) & 1u) ? gu_lim : n16;
         const uint4* __restrict__ s = (const uint4*) src;
-        uint4* __restrict__ t = (uint4*) apf->d2d_dst[i];
-        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
+        uint4* __restrict__ t = (uint4*) dst;
+        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < lim; j += (size_t) gridDim.x * blockDim.x)
             t[j] = s[j];
     }
 }
@@ -5416,7 +5455,9 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
 }
 
 __global__ void __launch_bounds__(256) moe_fetch_range_kernel(MoeDev d, int k, size_t off16, size_t end16) {
+    const unsigned int gu_skip = (off16 == 0 && d.apf != nullptr) ? d.apf->gu_hit_mask : 0u;
     for (int i = 0; i < k; ++i) {
+        if ((gu_skip >> i) & 1u) continue;
         const unsigned long long src = d.fetch_src[i];
         if (src == 0ull) continue;
         const uint4* s = (const uint4*) src;
@@ -5609,7 +5650,8 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
         const bool is_p2 = d.apf != nullptr ? (((d.apf->phase2_mask >> ei) & 1u) != 0u) : (d.fetch_src[ei] != 0ull);
         if (is_p2 != (d.gate_phase == 2)) return;
     }
-    const unsigned long long ptr = d.plan_ptr[ei];
+    const unsigned long long ptr =
+        (d.apf != nullptr && ((d.apf->gu_hit_mask >> ei) & 1u) != 0u) ? d.apf->d2d_src[ei] : d.plan_ptr[ei];
     if (ptr == 0ull) return;
     __shared__ float sg[GU_ROWS], su[GU_ROWS];
     __shared__ uint32_t s_tab[TabWords<TG>::n > 0 ? TabWords<TG>::n : 1];
@@ -7453,6 +7495,14 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
     launch_check("dsa_score");
 }
 
+void dsa_score_dev(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads,
+                   int cap_pools, const int* n_pools_dev, float* score, cudaStream_t s) {
+    if (cap_pools <= 0) return;
+    const size_t smem = ((size_t) idx_heads * key_dim + idx_heads) * sizeof(float);
+    dsa_score_dev_kernel<<<(cap_pools + 7) / 8, 256, smem, s>>>(iq, pooled, iw, key_dim, idx_heads, n_pools_dev, score);
+    launch_check("dsa_score_dev");
+}
+
 void dsa_score_rows(const DsaScoreRows& a, int n, int key_dim, int idx_heads, cudaStream_t s) {
     int most = 0;
     for (int r = 0; r < n; ++r) most = std::max(most, a.n_pools[r]);
@@ -7468,9 +7518,24 @@ void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_s
     launch_check("dsa_select");
 }
 
+void dsa_select_dev(const float* score, const int* meta_dev, int kpool, int top_pools_max, int select_tail,
+                    int* cells, cudaStream_t s) {
+    dsa_select_dev_kernel<<<1, 1024, 0, s>>>(score, meta_dev, kpool, top_pools_max, select_tail, cells);
+    launch_check("dsa_select_dev");
+}
+
 // every pool's cells in pool order, then the tail (dsa_select's when it takes all n_vis pools - the same cells, in
 // position order instead of the scores')
 __global__ void dsa_select_all_kernel(int n_vis, int kpool, int n_sel, int pos, int* __restrict__ cells) {
+    const int full = n_vis * kpool;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_sel; i += gridDim.x * blockDim.x)
+        cells[i] = i < full || (i - full < kpool - 1 && i <= pos) ? i : -1;
+}
+
+__global__ void dsa_select_all_dev_kernel(const int* __restrict__ meta, int kpool, int* __restrict__ cells) {
+    const int pos = meta[0];
+    const int n_vis = meta[1];
+    const int n_sel = meta[2];
     const int full = n_vis * kpool;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_sel; i += gridDim.x * blockDim.x)
         cells[i] = i < full || (i - full < kpool - 1 && i <= pos) ? i : -1;
@@ -7495,10 +7560,16 @@ void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaSt
     launch_check("dsa_select_all");
 }
 
+void dsa_select_all_dev(const int* meta_dev, int kpool, int n_sel_max, int* cells, cudaStream_t s) {
+    dsa_select_all_dev_kernel<<<(std::max(1, n_sel_max) + 255) / 256, 256, 0, s>>>(meta_dev, kpool, cells);
+    launch_check("dsa_select_all_dev");
+}
+
 // the split attention of one token: q_abs (n_head x kv_lora) over its selected cells -> ctx; false when the split
 // kernels are not available on this device (mla() then runs its one-kernel form)
 static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head,
-                             int qk_nope, int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, bool token = false);
+                             int qk_nope, int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, bool token = false,
+                             const int* n_sel_dev = nullptr);
 
 #if defined(MAYA_USE_HIP)
 namespace {
@@ -7675,10 +7746,26 @@ bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const
 }
 
 static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head,
-                             int qk_nope, int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, bool token) {
+                             int qk_nope, int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, bool token,
+                             const int* n_sel_dev) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev >= 16) return false;
+    if (n_sel_dev != nullptr && kv_lora == MLA_KV && getenv("MAYA_GLM_MLA1") == nullptr && mla_mma_on(dev)) {
+        int cap = 0;
+        float* part = mla_part(dev, n_head, kv_lora, MLA_NC, &cap);
+        if (part != nullptr) {
+            MlaToks tk{};
+            tk.n_sel[0] = n_sel;
+            tk.n_sel_dev = n_sel_dev;
+            mla_split_mma_kernel<<<dim3(MLA_NC, (n_head + 15) / 16, 1), 128, MLA_MMA_SMEM, s>>>(
+                q_abs, 0, lat, cells, 0, tk, n_head, qk_nope, part, lat_q8);
+            mla_combine_wide_kernel<<<dim3(n_head, (kv_lora + 127) / 128, 1), 128, 0, s>>>(
+                part, tk, n_head, kv_lora, ctx, 0);
+            launch_check("mla_attend_dev");
+            return true;
+        }
+    }
     if (mla_attend_batch(q_abs, 0, lat, cells, 0, &n_sel, 1, n_head, qk_nope, kv_lora, ctx, 0, s, lat_q8)) return true;
     // Volta: the prompt's one-pass tensor-core kernel in cell splits (MAYA_GLM_MLA_V70=0: the F32 chunks below)
     if (kv_lora == 512 && getenv("MAYA_GLM_MLA_ATTN1") == nullptr) {
@@ -7740,7 +7827,7 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
 
 void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint16_t* lat, const int* cells, int n_sel,
          int n_head, int qk_nope, int kv_lora, int v_head, void* out_q8_1, cudaStream_t s, bool lat_q8,
-         const MlaMarks* marks, bool token) {
+         const MlaMarks* marks, bool token, const int* n_sel_dev) {
     const auto mark = [marks](const char* nm) {
         if (marks) marks->fn(marks->ctx, nm);
     };
@@ -7771,7 +7858,7 @@ void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint1
     headwise_gemv_kernel<<<n_head * kv_lora / 32, 256, 0, s>>>(wk_b, q, kv_lora, qk_nope, q_abs, nullptr);
     mark("mla_q_abs");
     // the split attention: chunks of MLA_CHUNK cells, partials per (chunk, head), then the merge (mla_split_attend)
-    mla_split_attend(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, ctx, s, lat_q8, token);
+    mla_split_attend(q_abs, lat, cells, n_sel, n_head, qk_nope, kv_lora, ctx, s, lat_q8, token, n_sel_dev);
     mark("mla_attend");
     headwise_gemv_kernel<<<n_head * v_head / 32, 256, 0, s>>>(wv_b, ctx, v_head, kv_lora, nullptr,
                                                               (block_q8_1*) out_q8_1);
@@ -8189,6 +8276,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
     __syncthreads();
     if (tid == 0) {
         int npf = 0;
+        float best_margin = 1e9f;
         const int lim1 = min(a.k, a.pf_rank > 0 ? a.pf_rank : a.k);
         const int lim2 = min(lim1, a.pf_rank2 > 0 ? a.pf_rank2 : lim1);
         const int cap = min(a.max_pf, kAttnPfMax);
@@ -8201,6 +8289,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
                 const float margin = s_sel[e] - cut_sel;
                 if (npf == 0) {
                     if (margin < a.min_margin) continue;
+                    best_margin = margin;
                 } else {
                     if (i >= lim2 || margin < a.min_margin2) continue;
                 }
@@ -8210,6 +8299,211 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
                 ++npf;
             }
         }
+        const bool use_gu_only = (a.down_off > 0 && a.down_off < a.blob_bytes) &&
+                                 (a.force_gu_only || (a.gu_margin > 0.0f && best_margin < a.gu_margin));
+        apf->gu_only = use_gu_only ? 1 : 0;
+        apf->gu_n16 = a.down_off / 16;
+        apf->n = npf;
+        if (a.is_dsa && npf > 0) apf->dsa_req_seq = apf->dsa_req_seq + 1u;
+        __threadfence();
+        apf->layer = a.layer;
+        apf->stat_issued += (unsigned long long) npf;
+        apf->stat_layers += 1ull;
+        if (a.layer >= 0 && a.layer < 64) apf->stat_layer_issued[a.layer] += (unsigned long long) npf;
+    }
+}
+
+// Barrier-free 3-kernel APF plan (ZERO global spin barriers -> safe on BOTH s AND high-priority F->ps!):
+// 1) moe_attn_pf_hc_x_kernel<<<1, 512>>>: computes HC=2 dynamic pre_ffn + x_buf + inv_rms scale
+__global__ void __launch_bounds__(512) moe_attn_pf_hc_x_kernel(const MAYA_GRID_CONSTANT AttnPfFusedArgs a) {
+    const int tid = threadIdx.x;
+    AttnPfState* apf = a.d.apf;
+    if (apf == nullptr) return;
+    __shared__ float s_red[32];
+    __shared__ float s_ws[4];
+    if (!(a.hc_mode > 0 && a.R_old != nullptr && a.comb != nullptr && a.hc_ffn_base != nullptr &&
+          a.ffn_norm != nullptr && a.x_buf != nullptr)) {
+        if (tid == 0) apf->hc_scale = 1.0f;
+        return;
+    }
+    const int E = a.n_embd;
+    if (a.hc_mode >= 2 && a.hc_ffn_fn != nullptr && a.hc_ffn_scale != nullptr) {
+        float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f, ssR = 0.0f;
+        float cmat[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) cmat[i] = a.comb[i];
+        const size_t stride_m = (size_t) 4 * (size_t) E;
+        for (int e = tid; e < E; e += 512) {
+            const float r0 = a.R_old[0 * E + e];
+            const float r1 = a.R_old[1 * E + e];
+            const float r2 = a.R_old[2 * E + e];
+            const float r3 = a.R_old[3 * E + e];
+            float rn[4];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const float v = cmat[d * 4 + 0] * r0 + cmat[d * 4 + 1] * r1 + cmat[d * 4 + 2] * r2 +
+                                cmat[d * 4 + 3] * r3;
+                rn[d] = v;
+                ssR += v * v;
+            }
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                const size_t off = (size_t) d * (size_t) E + (size_t) e;
+                sm0 += __uint_as_float((uint32_t) a.hc_ffn_fn[0 * stride_m + off] << 16) * rn[d];
+                sm1 += __uint_as_float((uint32_t) a.hc_ffn_fn[1 * stride_m + off] << 16) * rn[d];
+                sm2 += __uint_as_float((uint32_t) a.hc_ffn_fn[2 * stride_m + off] << 16) * rn[d];
+                sm3 += __uint_as_float((uint32_t) a.hc_ffn_fn[3 * stride_m + off] << 16) * rn[d];
+            }
+        }
+        float v0 = block_sum(sm0, s_red);
+        float v1 = block_sum(sm1, s_red);
+        float v2 = block_sum(sm2, s_red);
+        float v3 = block_sum(sm3, s_red);
+        float vR = block_sum(ssR, s_red);
+        if (tid == 0) {
+            const float invR = rsqrtf(vR / (float) (4 * E) + a.norm_eps);
+            const float sc0 = a.hc_ffn_scale[0];
+            float sv[4] = {v0, v1, v2, v3};
+            float pre[4];
+            for (int d = 0; d < 4; ++d) {
+                const float z = sv[d] * invR * sc0 + a.hc_ffn_base[d];
+                pre[d] = 1.0f / (1.0f + expf(-z)) + a.hc_eps;
+            }
+            for (int s = 0; s < 4; ++s) {
+                float w = 0.0f;
+                for (int d = 0; d < 4; ++d) w += pre[d] * a.comb[d * 4 + s];
+                s_ws[s] = w;
+            }
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            float pre[4];
+            for (int d = 0; d < 4; ++d)
+                pre[d] = 1.0f / (1.0f + expf(-a.hc_ffn_base[d])) + a.hc_eps;
+            for (int s = 0; s < 4; ++s) {
+                float w = 0.0f;
+                for (int d = 0; d < 4; ++d) w += pre[d] * a.comb[d * 4 + s];
+                s_ws[s] = w;
+            }
+        }
+        __syncthreads();
+    }
+    const float w0 = s_ws[0], w1 = s_ws[1], w2 = s_ws[2], w3 = s_ws[3];
+    float ss2 = 0.0f;
+    for (int e = tid; e < E; e += 512) {
+        const float raw = w0 * a.R_old[0 * E + e] + w1 * a.R_old[1 * E + e] + w2 * a.R_old[2 * E + e] +
+                          w3 * a.R_old[3 * E + e];
+        ss2 += raw * raw;
+        a.x_buf[e] = raw * a.ffn_norm[e];
+    }
+    ss2 = block_sum(ss2, s_red);
+    if (tid == 0) apf->hc_scale = rsqrtf(ss2 / (float) E + a.norm_eps);
+}
+
+// 2) moe_attn_pf_router_kernel<<<72, 128>>>: 288 warps = 1 warp/expert BF16/F32 router dot product (ZERO barriers!)
+__global__ void __launch_bounds__(128) moe_attn_pf_router_kernel(const MAYA_GRID_CONSTANT AttnPfFusedArgs a) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gwarp = blockIdx.x * 4 + warp;
+    const int twarps = gridDim.x * 4;
+    const bool use_hc = (a.hc_mode > 0 && a.R_old != nullptr && a.comb != nullptr && a.hc_ffn_base != nullptr &&
+                         a.ffn_norm != nullptr && a.x_buf != nullptr);
+    const float* px = use_hc ? a.x_buf : a.x;
+    const float* nr = use_hc ? nullptr : a.norm_ratio;
+    const float logit_scale = (use_hc && a.d.apf != nullptr) ? a.d.apf->hc_scale : 1.0f;
+    for (int row = gwarp; row < a.n_expert; row += twarps) {
+        float s = 0.0f;
+        if (a.router_type == kTypeBF16) {
+            if (nr == nullptr) {
+                s = row_dot_bf16((const uint16_t*) a.router_w + (size_t) row * a.n_embd, px, a.n_embd, lane);
+            } else {
+                const uint4* r8 = (const uint4*) ((const uint16_t*) a.router_w + (size_t) row * a.n_embd);
+                const float4* x4 = (const float4*) px;
+                const float4* nr4 = (const float4*) nr;
+                for (int k = lane; k < a.n_embd / 8; k += 32) {
+                    const uint4 w = r8[k];
+                    const float4 xa = x4[2 * k], xb = x4[2 * k + 1];
+                    const float4 ra = nr4[2 * k], rb = nr4[2 * k + 1];
+                    s += __uint_as_float(w.x << 16) * (xa.x * ra.x) +
+                         __uint_as_float(w.x & 0xffff0000u) * (xa.y * ra.y) +
+                         __uint_as_float(w.y << 16) * (xa.z * ra.z) +
+                         __uint_as_float(w.y & 0xffff0000u) * (xa.w * ra.w) +
+                         __uint_as_float(w.z << 16) * (xb.x * rb.x) +
+                         __uint_as_float(w.z & 0xffff0000u) * (xb.y * rb.y) +
+                         __uint_as_float(w.w << 16) * (xb.z * rb.z) +
+                         __uint_as_float(w.w & 0xffff0000u) * (xb.w * rb.w);
+                }
+                s = warp_sum(s);
+            }
+        } else if (a.router_type == kTypeF32) {
+            s = row_dot_f32((const float*) a.router_w + (size_t) row * a.n_embd, px, a.n_embd, lane);
+        }
+        if (lane == 0) a.logits_out[row] = s * logit_scale;
+    }
+}
+
+// 3) moe_attn_pf_plan_only_kernel<<<1, 256>>>: top-k + residency lookup + GU-only gating (ZERO barriers!)
+__global__ void __launch_bounds__(256) moe_attn_pf_plan_only_kernel(const MAYA_GRID_CONSTANT AttnPfFusedArgs a) {
+    const int tid = threadIdx.x;
+    AttnPfState* apf = a.d.apf;
+    if (apf == nullptr) return;
+    __shared__ float s_sel[512];
+    __shared__ int s_ids[16];
+    __shared__ int bad;
+    if (tid == 0) bad = 0;
+    __syncthreads();
+    for (int e = tid; e < a.n_expert; e += blockDim.x) {
+        const float lg = a.logits_out[e];
+        const float p = 1.0f / (1.0f + expf(-lg));
+        const float sel = a.bias ? p + a.bias[e] : p;
+        s_sel[e] = sel;
+        if (!isfinite(lg) || !isfinite(sel)) atomicMax(&bad, 1);
+    }
+    __syncthreads();
+    if (bad != 0) {
+        if (tid == 0) { apf->n = 0; apf->layer = -1; }
+        return;
+    }
+    const int tk_n = min(a.n_expert, a.k + 1);
+    topk_warp(s_sel, a.n_expert, tk_n, s_ids);
+    __shared__ unsigned long long s_tab[8], s_rtab[8];
+    if (tid < a.k && tid < 8) {
+        const int e = s_ids[tid];
+        const size_t key = (size_t) a.layer * a.n_expert + (size_t) (e >= 0 && e < a.n_expert ? e : 0);
+        s_tab[tid] = a.d.tab[key];
+        s_rtab[tid] = a.d.tab[(size_t) a.d.n_keys + key];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int npf = 0;
+        float best_margin = 1e9f;
+        const int lim1 = min(a.k, a.pf_rank > 0 ? a.pf_rank : a.k);
+        const int lim2 = min(lim1, a.pf_rank2 > 0 ? a.pf_rank2 : lim1);
+        const int cap = min(a.max_pf, kAttnPfMax);
+        const int cut_id = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? s_ids[a.k] : s_ids[a.k - 1];
+        const float cut_sel = (cut_id >= 0 && cut_id < a.n_expert) ? s_sel[cut_id] : 0.0f;
+        for (int i = 0; i < lim1 && npf < cap; ++i) {
+            const int e = s_ids[i];
+            if (e < 0 || e >= a.n_expert) continue;
+            if (s_tab[i] == 0ull && s_rtab[i] != 0ull) {
+                const float margin = s_sel[e] - cut_sel;
+                if (npf == 0) {
+                    if (margin < a.min_margin) continue;
+                    best_margin = margin;
+                } else {
+                    if (i >= lim2 || margin < a.min_margin2) continue;
+                }
+                apf->ids[npf] = e;
+                apf->src[npf] = s_rtab[i];
+                apf->dst[npf] = a.stage_base + (unsigned long long) npf * (unsigned long long) a.stage_stride;
+                ++npf;
+            }
+        }
+        const bool use_gu_only = (a.down_off > 0 && a.down_off < a.blob_bytes) &&
+                                 (a.force_gu_only || (a.gu_margin > 0.0f && best_margin < a.gu_margin));
+        apf->gu_only = use_gu_only ? 1 : 0;
+        apf->gu_n16 = a.down_off / 16;
         apf->n = npf;
         if (a.is_dsa && npf > 0) apf->dsa_req_seq = apf->dsa_req_seq + 1u;
         __threadfence();
@@ -8233,6 +8527,13 @@ void moe_attn_pf_hc_plan(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
     else
         moe_attn_pf_hc_plan_kernel<<<std::max(1, std::min(64, blocks)), 256, 0, s>>>(a);
     launch_check("moe_attn_pf_hc_plan");
+}
+
+void moe_attn_pf_hc_plan_nobar(const AttnPfFusedArgs& a, cudaStream_t s) {
+    moe_attn_pf_hc_x_kernel<<<1, 512, 0, s>>>(a);
+    moe_attn_pf_router_kernel<<<72, 128, 0, s>>>(a);
+    moe_attn_pf_plan_only_kernel<<<1, 256, 0, s>>>(a);
+    launch_check("moe_attn_pf_hc_plan_nobar");
 }
 
 __global__ void moe_pf_need_kernel(const int* pf_n, const unsigned int* seq, unsigned int* need) {

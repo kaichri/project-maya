@@ -195,6 +195,7 @@ struct DsaPrepArgs {
     int idx_key = 128, kpool = 4;
     int ring = 1 << 30;   // the ik / ig caches hold positions modulo ring (a multiple of kpool)
     int p = 0;
+    const int* p_dev = nullptr;   // optional device pointer to current token position (for CUDA graph capture)
     float eps = 1e-5f;
 };
 void dsa_prep(const DsaPrepArgs& a, cudaStream_t s);
@@ -204,9 +205,13 @@ void dsa_prep(const DsaPrepArgs& a, cudaStream_t s);
 /// applies anywhere); the scores are the same bits either way.
 void dsa_score(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int n_pools,
                float* score, cudaStream_t s, bool token = false);
+void dsa_score_dev(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads,
+                   int cap_pools, const int* n_pools_dev, float* score, cudaStream_t s);
 /// The stable top-k of the pools (ties by lower index) expanded to cells, then the tail cells.
 void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
                 cudaStream_t s);
+void dsa_select_dev(const float* score, const int* meta_dev, int kpool, int top_pools_max, int select_tail,
+                    int* cells, cudaStream_t s);
 /// dsa_score of up to kMaxMvNt rows of different sequences (the batched rows) in one launch: row r's query, pools,
 /// weights, scores and pool count as dsa_score's arguments - each row's scores dsa_score's
 struct DsaScoreRows {
@@ -231,6 +236,7 @@ void dsa_select_rows(const DsaSelectRows& a, int n, int kpool, cudaStream_t s);
 /// token path's bit for bit
 bool dsa_select_all_on();
 void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaStream_t s);
+void dsa_select_all_dev(const int* meta_dev, int kpool, int n_sel_max, int* cells, cudaStream_t s);
 /// Absorbed MLA for one token, per head: q_abs = wk_b_h . q_h, scores over the selected latents,
 /// softmax, ctx, out_h = wv_b_h . ctx; writes the q8_1 of the n_head * v_head output.
 /// lat_q8: the cache holds INT8 latent records (see lat8_rec_bytes), else FP16 rows of kv_lora.
@@ -243,7 +249,7 @@ struct MlaMarks {
 /// token: the decode's token path - only it takes the take-two split attention MAYA_GLM_MLA_ATTN2 names (as dsa_score).
 void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint16_t* lat, const int* cells, int n_sel,
          int n_head, int qk_nope, int kv_lora, int v_head, void* out_q8_1, cudaStream_t s, bool lat_q8 = false,
-         const MlaMarks* marks = nullptr, bool token = false);
+         const MlaMarks* marks = nullptr, bool token = false, const int* n_sel_dev = nullptr);
 /// The same absorbed MLA in three steps for a verify window (each step mla()'s arithmetic, bit for bit): the head-wise
 /// q_abs = wk_b . q of `ncol` tokens at once (q rows q_stride floats apart, q_abs rows qa_stride), one token's attention
 /// over its selected cells into ctx (n_head x kv_lora; false: not available here - use mla()), and the head-wise
@@ -318,6 +324,10 @@ struct AttnPfState {
     unsigned long long src[kAttnPfMax];
     unsigned long long dst[kAttnPfMax];
     unsigned int phase2_mask;
+    unsigned int gu_hit_mask;       // bit i = 1: expert i had Gate+Up prefetched in d2d_src[i], Down still fetched into plan_ptr[i]
+    int gu_only;                    // 1: current layer APF transferred only Gate+Up [0, gu_n16*16)
+    size_t gu_n16;                  // down_off / 16 when gu_only == 1
+    float hc_scale;                 // inv_rms scale written by barrier-free hc_x kernel for router kernel
     unsigned long long d2d_src[8];
     unsigned long long d2d_dst[8];
     unsigned int dsa_req_seq;
@@ -571,15 +581,19 @@ struct AttnPfFusedArgs {
     unsigned long long stage_base = 0;
     size_t stage_stride = 0;
     size_t blob_bytes = 0;
+    size_t down_off = 0;               // byte offset of Down weights (Gate+Up = [0, down_off))
     int max_pf = 1;
     int pf_rank = 6;
     int pf_rank2 = 3;
     float min_margin = 0.0f;
     float min_margin2 = 0.0f;
     bool is_dsa = false;
+    bool force_gu_only = false;        // transfer only Gate+Up [0, down_off) for this layer
+    float gu_margin = 0.0f;            // if > 0 and !is_dsa and margin < gu_margin, downgrade to Gate+Up-only!
 };
 void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s);
 void moe_attn_pf_hc_plan(const AttnPfFusedArgs& a, int blocks, cudaStream_t s);
+void moe_attn_pf_hc_plan_nobar(const AttnPfFusedArgs& a, cudaStream_t s);
 /// MAYA_GLM_PF_CE: need = (this route prefetched anything) ? its seq : 0 - read after the route, on its stream
 void moe_pf_need(const MoeDev& d, unsigned int* need, cudaStream_t s);
 /// MAYA_GLM_PF_CE: hold the stream until flag reaches need (no-op for need 0; gives up after ~25 s)

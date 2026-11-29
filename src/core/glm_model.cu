@@ -3360,6 +3360,14 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                  // a draft's head rows (GlmDflash::split_head)
                  al((uint64_t) kWinMax * g_.n_embd * 4) + al((uint64_t) kWinMax * nc * 4) + al(kHdCandBytes) + al(4);
     }
+    const auto vram_ck = [&](const char* tag) {
+        if (getenv("MAYA_GLM_VRAM_AUDIT") == nullptr) return;
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess)
+            std::fprintf(stderr, "glm vram-audit CUDA%d [%s]: used=%.1f MiB free=%.1f MiB\n",
+                         dev_, tag, (double)(tot - fr) / 1048576.0, (double)fr / 1048576.0);
+    };
+    vram_ck("before_w_arena");
     {
         cudaError_t e_ = cudaMalloc(&w_arena_, bytes);
         if (e_ != cudaSuccess) {
@@ -3707,8 +3715,11 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         return false;
     if (lay_.glm_dsa()) std::fprintf(stderr, "glm pack: CUDA%d %s\n", dev_, lay_.describe().c_str());
     { cudaError_t e_ = cudaMalloc(&state_, state_bytes_); if (e_ != cudaSuccess) { err = std::string("pack: ") + cudaGetErrorString(e_); return false; } }
+    vram_ck("after_state");
     if (kv_cells > 0 && !kv_stream_setup(kv_cells, err)) return false;
+    vram_ck("after_kv_stream");
     if (fast_mode_ && !seq_alloc_arenas(err)) return false;   // MAYA_GLM_SEQS: before the expert pool takes the rest
+    vram_ck("after_seq_arenas");
 
     const int64_t ff_max = std::max<long long>({g_.n_ff_dense, (int64_t) g_.n_ff_exp * g_.n_shared});
     int64_t s = 0;
