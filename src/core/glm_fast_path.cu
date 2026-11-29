@@ -1324,17 +1324,26 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->lp.assign((size_t) NL, FastState::LayerPool{});
     F->slot_of.assign((size_t) NL * g.n_expert, -1);
     if (n_moe > 0) {
-        // the scratch slots: a fetched expert that found no spare lands here (8 = one per routed entry)
+        if (const char* su = getenv("MAYA_GLM_SOFT_UNCOND"))
+            F->soft_uncond = std::atoi(su) != 0;
+        // the scratch slots: a fetched expert that found no spare lands here. With kSoftVictims >= 8 and
+        // unconditional soft-spare admission (single-sequence, no spec), every miss promotes in-place into
+        // a soft-victim VRAM slot, so 1 safety scratch slot suffices (reclaiming 7 * sstride = ~87 MiB for the pool!).
         const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
-        if (cudaMalloc(&F->scratch, 8 * sstride) != cudaSuccess) {
+        const bool mirror_on = getenv("MAYA_GLM_RAM_MIRROR") != nullptr && std::atoi(getenv("MAYA_GLM_RAM_MIRROR")) != 0;
+        const bool ss_on = getenv("MAYA_GLM_SOFT_SPARE") != nullptr && std::atoi(getenv("MAYA_GLM_SOFT_SPARE")) != 0;
+        const size_t n_scratch = (mirror_on && ss_on && F->soft_uncond && gf::kSoftVictims >= g.n_exp_used &&
+                                  !mtp_dec_ && !dflash_on_ && n_parts_ == 1 && seq_count() == 1) ? 1u : 8u;
+        if (cudaMalloc(&F->scratch, n_scratch * sstride) != cudaSuccess) {
             err = "glm fast: the scratch slots did not allocate";
             return false;
         }
-        F->scratch_bytes = 8 * sstride;
+        F->scratch_bytes = n_scratch * sstride;
         glmd::graph_generation_bump("moe scratch slots");   // glm-dsa B15.6
         {
             unsigned long long sp[8];
-            for (int i = 0; i < 8; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
+            for (int i = 0; i < 8; ++i)
+                sp[i] = (unsigned long long) (F->scratch + (size_t) (n_scratch == 1u ? 0 : i) * sstride);
             cudaMemcpy(F->md.scratch, sp, sizeof sp, cudaMemcpyHostToDevice);
         }
         // Self-layer attention-overlapped prefetch staging slots (MAYA_GLM_ATTN_PF_N=1..3)
@@ -1370,8 +1379,6 @@ bool Glm5Model::fast_setup(std::string& err) {
             F->seg_graph = std::atoi(sg) != 0;
         if (const char* sf = getenv("MAYA_GLM_SPLIT_FETCH"))
             F->split_fetch = std::atoi(sf) != 0;
-        if (const char* su = getenv("MAYA_GLM_SOFT_UNCOND"))
-            F->soft_uncond = std::atoi(su) != 0;
         if (const char* apb = getenv("MAYA_GLM_APF_PLAN_BLOCKS"))
             F->apf_plan_blocks = std::max(1, std::min(144, std::atoi(apb)));
         const int apf_slots = std::max(F->attn_pf_n, F->attn_pf_dsa_n);
@@ -1514,12 +1521,12 @@ bool Glm5Model::fast_setup(std::string& err) {
         cudaMemGetInfo(&free_b, &total_b);
         {
             const double G = 1073741824.0, used = (double) (total_b - free_b);
-            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + 8 * sstride);
+            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + F->scratch_bytes);
             std::fprintf(stderr, "glm fast: CUDA%d VRAM before the expert pool: %.2f of %.2f GB in use - dense weights %.2f, "
                                  "state/KV (%lld ctx) %.2f, activations %.2f, other (context, MTP, scratch, prompt path) "
                                  "%.2f\n", dev_, used / G, (double) total_b / G, (double) w_arena_bytes_ / G,
                          (long long) max_ctx_, (double) state_bytes_ / G,
-                         (double) (sc_bytes_ + F->arena_bytes + 8 * sstride) / G, (used - known) / G);
+                         (double) (sc_bytes_ + F->arena_bytes + F->scratch_bytes) / G, (used - known) / G);
         }
         // the budget: the free VRAM less the reserve (--vram-reserve-mib), or --expert-cache N's (pool_budget), less
         // what this PC's start and requests allocated after the pool before (#1026: late_read)
