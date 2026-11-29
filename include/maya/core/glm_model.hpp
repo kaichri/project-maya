@@ -675,7 +675,7 @@ public:
     void fast_read_expert_x3(int il, int e, uint8_t* blob);   // a whole EXL3 expert in as few reads as it allows
     void fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[8]);   // LOOKAHEAD
     void fast_ahead_reader();
-    bool fast_boundary(std::string& err);                  // between tokens: apply finished promotions
+    bool fast_boundary(std::string& err, bool deferred = false); // between tokens: apply finished promotions
     int fast_sample(maya::kernels::SamplerParams& sp, std::string& err);   // this half's logits, sampled on its stream
     int fast_sample_verify(maya::kernels::SamplerParams& sp, std::string& err);   // speculative sampling's verify
     int64_t ram_budget_ = -1;                              // bytes of pinned RAM tier for this half (-1: derive)

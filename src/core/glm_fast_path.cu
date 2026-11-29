@@ -917,6 +917,8 @@ bool Glm5Model::fast_setup(std::string& err) {
         cudaEventCreateWithFlags(&F->ev_pf, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pf2, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_d2d, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&F->ev_routes_done, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&F->ev_bnd_done, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pf_prev, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_done, cudaEventDisableTiming) != cudaSuccess) {
         err = "glm fast: streams/events did not create";
@@ -1362,6 +1364,10 @@ bool Glm5Model::fast_setup(std::string& err) {
             F->attn_pf_hc = std::max(0, std::min(2, std::atoi(aphc)));
         if (const char* apdg = getenv("MAYA_GLM_ATTN_PF_DIAG"))
             F->attn_pf_diag = std::atoi(apdg) != 0;
+        if (const char* bnd_ov = getenv("MAYA_GLM_BND_OVERLAP"))
+            F->bnd_overlap = std::atoi(bnd_ov) != 0;
+        if (const char* sg = getenv("MAYA_GLM_SEG_GRAPH"))
+            F->seg_graph = std::atoi(sg) != 0;
         const int apf_slots = std::max(F->attn_pf_n, F->attn_pf_dsa_n);
         if (apf_slots > 0) {
             F->apf_stage_stride = sstride;
@@ -5529,6 +5535,8 @@ void Glm5Model::fast_destroy() {
     if (F->ev_pf) cudaEventDestroy(F->ev_pf);
     if (F->ev_pf2) cudaEventDestroy(F->ev_pf2);
     if (F->ev_d2d) cudaEventDestroy(F->ev_d2d);
+    if (F->ev_routes_done) cudaEventDestroy(F->ev_routes_done);
+    if (F->ev_bnd_done) cudaEventDestroy(F->ev_bnd_done);
     if (F->ev_pf_prev) cudaEventDestroy(F->ev_pf_prev);
     if (F->cs) cudaStreamDestroy(F->cs);
     if (F->copy) cudaStreamDestroy(F->copy);
@@ -6739,12 +6747,17 @@ void Glm5Model::fast_ahead_reader() {
 // (3) every layer's spares are refilled - from free slots, else by evicting the layer's least-used resident
 // (demoted into the RAM tier when it beats the RAM tier's least-used, dropped otherwise); (4) the RAM tier keeps
 // a few free slots for disk reads.  The table edits ride one small update kernel at the head of the next token.
-bool Glm5Model::fast_boundary(std::string& err) {
+bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
     FastState* F = fast_;
     if (F == nullptr || F->lp.empty() || F->rc.empty()) return true;
     // Also catches an asynchronous failure before waiting for routes that may never have been published.
-    if (!glmfast::cuda_ok(cudaStreamSynchronize(F->cs), "glm boundary compute", err) || !F->route_ok(err))
-        return false;
+    if (deferred) {
+        if (!glmfast::cuda_ok(cudaEventSynchronize(F->ev_routes_done), "glm boundary routes event", err) || !F->route_ok(err))
+            return false;
+    } else {
+        if (!glmfast::cuda_ok(cudaStreamSynchronize(F->cs), "glm boundary compute", err) || !F->route_ok(err))
+            return false;
+    }
     const Glm5Geometry& g = g_;
     while (F->processed.load(std::memory_order_acquire) < F->expected) cpu_relax();
     std::lock_guard<std::mutex> lk(F->mu);
@@ -7430,8 +7443,9 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     }
                 }
             }
+            cudaStream_t up_s = deferred ? F->copy : F->cs;
             ok = glmfast::cuda_ok(cudaMemcpyAsync(F->dcnt_d, F->dheat_h, (size_t) F->n_keys * sizeof(unsigned int),
-                                                  cudaMemcpyHostToDevice, F->cs), "glm dual_ema upload", err);
+                                                  cudaMemcpyHostToDevice, up_s), "glm dual_ema upload", err);
         }
         if (ok && F->soft_spare) {
             for (int il = l0_; il < lt_; ++il) {
@@ -7473,9 +7487,16 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     picked[np++] = best_s;
                 }
             }
+            cudaStream_t up_s = deferred ? F->copy : F->cs;
             ok = glmfast::cuda_ok(cudaMemcpyAsync(F->soft_vic_d, F->soft_vic_h,
                                                   (size_t) NL * gf::kSoftVictims * sizeof(gf::SoftVictim),
-                                                  cudaMemcpyHostToDevice, F->cs), "glm soft_vic upload", err);
+                                                  cudaMemcpyHostToDevice, up_s), "glm soft_vic upload", err);
+        }
+        if (ok && deferred) {
+            cudaEventRecord(F->ev_bnd_done, F->copy);
+#if defined(_WIN32)
+            if (cudaStreamQuery(F->copy) == cudaErrorNotReady) cudaGetLastError();
+#endif
         }
     }
     if (ok && !fast_helper_adapt(err)) return false;
@@ -8169,18 +8190,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                             F->max_pf == 0 && F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
                             F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_ &&
                             F->apf_d != nullptr && F->apf_stage != nullptr;
-    for (int il = l0_; il < l1_; ++il) {
+    const auto run_layer = [&](int il) -> bool {
         const auto& Ly = F->L[(size_t) il];
         const bool pf_in = pf_pending;
         const bool pf_out = graph_prefetch && Ly.moe && il + 1 < l1_ && F->L[(size_t) il + 1].moe;
-        // a pipelined window's token: is it past a wrong draft by now (its heavy kernels then do nothing).  The
-        // window's first token never is (the first wrong draft is token 1 or later): its first layer here clears the
-        // flag a cancelled token may have left, and its other layers go without the gate (a host-memory read each)
-        if (F->win.pipe_t >= 0 && F->win.from != nullptr && F->win.skip_d != nullptr && (F->win.pipe_t > 0 || il == l0_))
-            gf::skip_gate(F->win.from, F->win.pipe_t, F->win.skip_d, s);
-        // the speculative pass of the two-half decode (MAYA_GLM_SPEC_CANCEL): was its draft found wrong meanwhile
-        if (F->spec_gate) gf::skip_gate(F->spec_live_h, 0, F->spec_skip_d, s);
-        const auto body = [&]() -> bool {
         // ---- the attention-side read (fused with the previous FFN's write)
         gf::HcArgs h;
         h.block_out = il == l0_ ? nullptr : F->ffn;
@@ -8413,19 +8426,79 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             return true;
         }
         return ffn_body();
-        };
+    };
+    for (int il = l0_; il < l1_; ++il) {
+        if (F->bnd_deferred && il >= g.dense_lead) {
+            // Flush embed + Dense Layers 0..2 so GPU executes (~550 us) concurrently with CPU fast_boundary!
+#if defined(_WIN32)
+            if (cudaStreamQuery(s) == cudaErrorNotReady) cudaGetLastError();
+#endif
+            F->bnd_deferred = false;
+            if (!fast_boundary(err, true)) return false;
+            cudaStreamWaitEvent(s, F->ev_bnd_done, 0);
+        }
+        const auto& Ly = F->L[(size_t) il];
+        const bool pf_in = pf_pending;
+        const bool pf_out = graph_prefetch && Ly.moe && il + 1 < l1_ && F->L[(size_t) il + 1].moe;
+        // a pipelined window's token: is it past a wrong draft by now (its heavy kernels then do nothing).  The
+        // window's first token never is (the first wrong draft is token 1 or later): its first layer here clears the
+        // flag a cancelled token may have left, and its other layers go without the gate (a host-memory read each)
+        if (F->win.pipe_t >= 0 && F->win.from != nullptr && F->win.skip_d != nullptr && (F->win.pipe_t > 0 || il == l0_))
+            gf::skip_gate(F->win.from, F->win.pipe_t, F->win.skip_d, s);
+        // the speculative pass of the two-half decode (MAYA_GLM_SPEC_CANCEL): was its draft found wrong meanwhile
+        if (F->spec_gate) gf::skip_gate(F->spec_live_h, 0, F->spec_skip_d, s);
+        // MAYA_GLM_SEG_GRAPH=1: capture contiguous KDA / Dense triplets in a single CUDA graph (45 -> 23 launches/tok)
+        if (F->seg_graph && graphs && Ly.recr && !dumps && F->win.pipe_t < 0 && !F->spec_gate && !defer) {
+            int il1 = il + 1;
+            const bool is_dense_seg = (il < g.dense_lead);
+            while (il1 < l1_ && F->L[(size_t) il1].recr && ((il1 < g.dense_lead) == is_dense_seg)) ++il1;
+            if (il1 - il > 1) {
+                bool replayed = false;
+                float *const rc0 = Rc, *const ro0 = Ro;
+                const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc, Ro, F->all_resident, F->win.pipe_t, ablating(),
+                                                    key_pm, key_mw, key_mf};
+                uint64_t seg_reqs = 0;
+                bool has_dev_moe = false;
+                for (int j = il; j < il1; ++j) {
+                    const auto& Lj = F->L[(size_t) j];
+                    if (Lj.moe) {
+                        if (dev_route_active && !Lj.exl3) has_dev_moe = true;
+                        else ++seg_reqs;
+                    }
+                }
+                const auto seg_body = [&]() -> bool {
+                    for (int j = il; j < il1; ++j)
+                        if (!run_layer(j)) return false;
+                    return true;
+                };
+                if (!F->kda_graphs.enqueue(200 + il, key, s, F->expected, seg_reqs, seg_body, replayed, err)) {
+                    if (!graph_fallback(err)) return false;
+                    Rc = rc0;
+                    Ro = ro0;
+                    pf_pending = pf_in;
+                    if (!seg_body()) return false;
+                }
+                if (replayed) {
+                    if (il == l0_) std::swap(Rc, Ro);
+                    if (has_dev_moe) F->dev_route_pending = true;
+                }
+                il = il1 - 1;
+                continue;
+            }
+        }
         if (graphs && Ly.recr) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
             const uint64_t reqs = (Ly.moe && !(dev_route_active && !Ly.exl3)) ? 1 : 0;
-            if (!F->kda_graphs.enqueue(il, key, s, F->expected, reqs, body, replayed, err)) {
+            const auto single_body = [&]() -> bool { return run_layer(il); };
+            if (!F->kda_graphs.enqueue(il, key, s, F->expected, reqs, single_body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
                 Rc = rc0;
                 Ro = ro0;
                 pf_pending = pf_in;
-                if (!body()) return false;
+                if (!run_layer(il)) return false;
             }
             // Capture executes the host pointer swaps; replay only executes device
             // work. Maintain the identical residual convention in both cases.
@@ -8435,7 +8508,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (Ly.moe) pf_pending = pf_out;
                 if (Ly.moe && dev_route_active && !Ly.exl3) F->dev_route_pending = true;
             }
-        } else if (!body()) {
+        } else if (!run_layer(il)) {
             return false;
         }
         // Windows HIP: the queued layers go to the GPU now - the first at once (it waited for the boundary), then every
@@ -8449,9 +8522,11 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     // keep the convention "the residual lives at state_" for the hop and the head: copy back
     if (Ro != state_)
         cudaMemcpyAsync(state_, Ro, (size_t) g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s);
-    if (F->dev_route_on && F->dev_route_pending)
+    if (F->dev_route_on && F->dev_route_pending) {
         cudaMemcpyAsync(F->dev_routes_h, F->dev_routes_d, F->L.size() * sizeof(gf::DevRouteRec),
                         cudaMemcpyDeviceToHost, s);
+        cudaEventRecord(F->ev_routes_done, s);
+    }
     { cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) { err = std::string("glm fast: ") + cudaGetErrorString(e); return false; } }
     return true;
 }
@@ -8461,12 +8536,24 @@ bool Glm5Model::fast_token(int32_t token, std::string& err) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     const int64_t p = pos_++;
+    // MAYA_GLM_BND_OVERLAP=1: defer fast_boundary past embed + Dense L0..2 (~550 us GPU) so Dual-EMA/Markov/Soft-Spare
+    // CPU accounting + H2D upload run completely concurrently with Dense L0..2, joining before Layer 3!
+    static const bool tv_on = getenv("MAYA_GLM_TIER_VERIFY") != nullptr && std::atoi(getenv("MAYA_GLM_TIER_VERIFY")) != 0;
+    const bool can_defer = F->bnd_overlap && split_next_ == nullptr && !mtp_dec_ && !dflash_on_ &&
+                           F->ram_mirror && F->soft_spare && F->dev_route_on && F->dev_route_pending &&
+                           F->cpu_plan == 0ull && !F->prof_on && l0_ == 0 && g.dense_lead >= 3 &&
+                           F->bg.empty() && F->draining.empty() && !F->bg_hold && !tv_on &&
+                           F->processed.load(std::memory_order_acquire) == F->expected;
     // between tokens (every device idle): finished promotions go live in the device tables
     Glm5Model* last = this;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
-        cudaSetDevice(m->dev_);
-        if (!m->fast_boundary(err)) return false;
-        last = m;
+    if (can_defer) {
+        F->bnd_deferred = true;
+    } else {
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+            cudaSetDevice(m->dev_);
+            if (!m->fast_boundary(err)) return false;
+            last = m;
+        }
     }
     // the one-GPU MTP decode's NextN cache: its entry p - 1 from the trunk's hidden state of p - 1 and this token (on
     // the part with the block, queued before this token's layers there)

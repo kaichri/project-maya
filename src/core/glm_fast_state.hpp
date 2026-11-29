@@ -1086,6 +1086,11 @@ struct Glm5Model::FastState {
     cudaEvent_t ev_x_done = nullptr;         // KDA-graph-internal event after attn_pred_router + plan on F->ps
     cudaEvent_t ev_pf2 = nullptr;            // join event (reserved)
     cudaEvent_t ev_d2d = nullptr;            // join event for deferred VRAM-to-VRAM promotion copy
+    cudaEvent_t ev_routes_done = nullptr;    // recorded after dev_routes_h D2H at end of fast_layers
+    cudaEvent_t ev_bnd_done = nullptr;       // recorded after deferred fast_boundary H2D on F->copy
+    bool bnd_overlap = false;                // MAYA_GLM_BND_OVERLAP=1: hide fast_boundary behind Dense L0..2
+    bool bnd_deferred = false;               // true when current token deferred fast_boundary past embed+L0..2
+    bool seg_graph = false;                  // MAYA_GLM_SEG_GRAPH=1: capture contiguous KDA/dense triplets in 1 graph
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)
