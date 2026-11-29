@@ -2089,10 +2089,22 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (const char* v = getenv("MAYA_GLM_EMA_GSLOW")) F->ema_g_slow = std::max(0.01f, std::min(0.9999f, (float) std::atof(v)));
             if (const char* v = getenv("MAYA_GLM_EMA_WFAST")) F->ema_w_fast = std::max(0.0f, std::min(1.0f, (float) std::atof(v)));
             if (const char* v = getenv("MAYA_GLM_EMA_RANK_W")) F->ema_rank_w = std::atoi(v) != 0;
+            if (const char* v = getenv("MAYA_GLM_NEAR_WF")) F->near_wf = std::max(0.0f, (float) std::atof(v));
+            if (const char* v = getenv("MAYA_GLM_NEAR_WS")) F->near_ws = std::max(0.0f, (float) std::atof(v));
+            if (const char* v = getenv("MAYA_GLM_NEAR_K")) F->near_k = std::max(0, std::min(16, std::atoi(v)));
+            if (const char* v = getenv("MAYA_GLM_MARKOV_W")) F->markov_w = std::max(0.0f, (float) std::atof(v));
+            if (const char* v = getenv("MAYA_GLM_COOC_W")) F->cooc_w = std::max(0.0f, (float) std::atof(v));
+            if (const char* v = getenv("MAYA_GLM_MARKOV_DECAY")) F->markov_decay = std::max(0.50f, std::min(0.999f, (float) std::atof(v)));
             if (F->dual_ema) {
                 F->ema_fast.assign((size_t) F->n_keys, 0.0f);
                 F->ema_slow.assign((size_t) F->n_keys, 0.0f);
                 F->ema_routed.assign((size_t) NL, 0);
+                if (F->markov_w > 0.0f) F->markov_mat.assign((size_t) NL * (size_t) g.n_expert * (size_t) g.n_expert, 0.0f);
+                if (F->cooc_w > 0.0f) F->cooc_mat.assign((size_t) NL * (size_t) g.n_expert * (size_t) g.n_expert, 0.0f);
+                if (F->markov_w > 0.0f || F->cooc_w > 0.0f) {
+                    F->prev_route_ids.assign((size_t) NL * 8u, -1);
+                    F->curr_route_ids.assign((size_t) NL * 8u, -1);
+                }
                 if (cudaHostAlloc((void**) &F->dheat_h, (size_t) F->n_keys * sizeof(unsigned int), cudaHostAllocDefault) != cudaSuccess ||
                     cudaMalloc((void**) &F->dcnt_d, (size_t) F->n_keys * sizeof(unsigned int)) != cudaSuccess) {
                     err = "glm fast: Dual-EMA heat buffers did not allocate";
@@ -2103,8 +2115,10 @@ bool Glm5Model::fast_setup(std::string& err) {
                 F->md.dcnt = F->dcnt_d;
                 F->md.dual_ema = true;
                 F->md.ema_rank_w = F->ema_rank_w;
-                std::fprintf(stderr, "glm fast: CUDA%d Dual-EMA cache enabled (gf=%.3f, gs=%.3f, wf=%.2f, rank_w=%d)\n",
-                             dev_, F->ema_g_fast, F->ema_g_slow, F->ema_w_fast, (int) F->ema_rank_w);
+                std::fprintf(stderr, "glm fast: CUDA%d Dual-EMA cache enabled (gf=%.3f, gs=%.3f, wf=%.2f, rank_w=%d, "
+                                     "near=%.2f/%.2f k=%d, markov=%.2f, cooc=%.2f, md=%.2f)\n",
+                             dev_, F->ema_g_fast, F->ema_g_slow, F->ema_w_fast, (int) F->ema_rank_w,
+                             F->near_wf, F->near_ws, F->near_k, F->markov_w, F->cooc_w, F->markov_decay);
             }
             if (F->soft_spare) {
                 const size_t sv_bytes = (size_t) NL * gf::kSoftVictims * sizeof(gf::SoftVictim);
@@ -6748,9 +6762,22 @@ bool Glm5Model::fast_boundary(std::string& err) {
             const unsigned int fetch = rec.fetch_mask, promo = rec.promo_mask, skip = rec.skip_mask;
             if (skip != 0u) F->disk_skips.fetch_add((uint64_t) std::popcount(skip), std::memory_order_relaxed);
             uint64_t nh = 0;
-            if (F->dual_ema) F->ema_routed[(size_t) il] = 1;
+            if (F->dual_ema) {
+                F->ema_routed[(size_t) il] = 1;
+                if ((F->near_wf > 0.0f || F->near_ws > 0.0f) && F->near_k > 0) {
+                    const size_t base = (size_t) il * (size_t) g.n_expert;
+                    for (int nk = 0; nk < F->near_k && nk < 16; ++nk) {
+                        const uint16_t ne = rec.near_ids[nk];
+                        if ((int) ne >= g.n_expert) continue;
+                        const float mult = std::max(0.1f, 1.0f - 0.06f * (float) nk);
+                        F->ema_fast[base + (size_t) ne] += F->near_wf * mult;
+                        F->ema_slow[base + (size_t) ne] += F->near_ws * mult;
+                    }
+                }
+            }
             for (int i = 0; i < K; ++i) {
                 const int e = rec.ids[i];
+                if (!F->curr_route_ids.empty() && i < 8) F->curr_route_ids[(size_t) il * 8u + (size_t) i] = e;
                 const int key = il * g.n_expert + e;
                 if (F->cnt[(size_t) key] < (1u << 24)) ++F->cnt[(size_t) key];
                 if (F->dual_ema) {
@@ -7331,17 +7358,69 @@ bool Glm5Model::fast_boundary(std::string& err) {
         const int NE = g.n_expert;
         if (F->dual_ema) {
             const float gf = F->ema_g_fast, gs = F->ema_g_slow, wf = F->ema_w_fast, ws = 1.0f - wf;
+            const bool do_markov = F->markov_w > 0.0f && !F->markov_mat.empty();
+            const bool do_cooc = F->cooc_w > 0.0f && !F->cooc_mat.empty();
+            const float mw = F->markov_w, cw = F->cooc_w, md = F->markov_decay;
+            const int K = std::min(8, g.n_exp_used);
+            float pred_buf[512];
             for (int il = l0_; il < lt_; ++il) {
                 if (!F->L[(size_t) il].moe) continue;
                 const size_t base = (size_t) il * NE;
                 if (F->ema_routed[(size_t) il]) {
                     F->ema_routed[(size_t) il] = 0;
+                    const bool has_pred = (do_markov || do_cooc) && NE <= 512 && F->curr_route_ids[(size_t) il * 8u] >= 0;
+                    if (has_pred) {
+                        std::memset(pred_buf, 0, (size_t) NE * sizeof(float));
+                        const int* cur = F->curr_route_ids.data() + (size_t) il * 8u;
+                        int* prv = F->prev_route_ids.data() + (size_t) il * 8u;
+                        if (do_markov) {
+                            float* mat = F->markov_mat.data() + (size_t) il * (size_t) NE * (size_t) NE;
+                            if (prv[0] >= 0) {
+                                for (int i = 0; i < K; ++i) {
+                                    const int pe = prv[i];
+                                    if (pe < 0 || pe >= NE) continue;
+                                    float* row = mat + (size_t) pe * (size_t) NE;
+                                    for (int e = 0; e < NE; ++e) row[e] *= md;
+                                    for (int j = 0; j < K; ++j) {
+                                        const int ce = cur[j];
+                                        if (ce >= 0 && ce < NE) row[ce] += 1.0f;
+                                    }
+                                }
+                            }
+                            for (int i = 0; i < K; ++i) {
+                                const int ce = cur[i];
+                                if (ce < 0 || ce >= NE) continue;
+                                const float* row = mat + (size_t) ce * (size_t) NE;
+                                for (int e = 0; e < NE; ++e) pred_buf[e] += mw * row[e];
+                            }
+                        }
+                        if (do_cooc) {
+                            float* mat = F->cooc_mat.data() + (size_t) il * (size_t) NE * (size_t) NE;
+                            for (int i = 0; i < K; ++i) {
+                                const int ce = cur[i];
+                                if (ce < 0 || ce >= NE) continue;
+                                float* row = mat + (size_t) ce * (size_t) NE;
+                                for (int e = 0; e < NE; ++e) row[e] *= md;
+                                for (int j = 0; j < K; ++j) {
+                                    const int ce2 = cur[j];
+                                    if (ce2 >= 0 && ce2 < NE && ce2 != ce) row[ce2] += 1.0f;
+                                }
+                            }
+                            for (int i = 0; i < K; ++i) {
+                                const int ce = cur[i];
+                                if (ce < 0 || ce >= NE) continue;
+                                const float* row = mat + (size_t) ce * (size_t) NE;
+                                for (int e = 0; e < NE; ++e) pred_buf[e] += cw * row[e];
+                            }
+                        }
+                        for (int i = 0; i < K; ++i) prv[i] = cur[i];
+                    }
                     for (int e = 0; e < NE; ++e) {
                         const float f = F->ema_fast[base + (size_t) e] * gf;
                         const float sl = F->ema_slow[base + (size_t) e] * gs;
                         F->ema_fast[base + (size_t) e] = f;
                         F->ema_slow[base + (size_t) e] = sl;
-                        const float sc = wf * f + ws * sl;
+                        const float sc = wf * f + ws * sl + (has_pred ? pred_buf[e] : 0.0f);
                         F->dheat_h[base + (size_t) e] = sc >= 1e6f ? 1024000000u : (unsigned int) (sc * 1024.0f + 0.5f);
                     }
                 } else {

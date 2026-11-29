@@ -4079,8 +4079,19 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     // topk_rank has them with the top k; else the top k are -inf in s_sel after the selection, so it simply goes on
     // (s_sel is rewritten for the prediction below)
     __shared__ int s_near[16];
-    if (a.rank_sel) topk_rank(s_sel, E, a.k, s_ids, a.near_n, s_near);
-    else if (E <= 512) topk_warp(s_sel, E, a.k, s_ids);
+    __shared__ int s_near_dev[16];
+    if (tid < 16) s_near_dev[tid] = 0xffff;
+    if (a.rank_sel) {
+        const bool dev_near = (a.near_n == 0 && a.d.dev_routes != nullptr && a.d.dual_ema);
+        topk_rank(s_sel, E, a.k, s_ids, dev_near ? 16 : a.near_n, dev_near ? s_near_dev : s_near);
+    } else if (E <= 512 && a.d.dev_routes != nullptr && a.d.dual_ema && a.near_n == 0 && a.k <= 8) {
+        __shared__ int s_top24[24];
+        const int kn = min(E, a.k + 16);
+        topk_warp(s_sel, E, kn, s_top24);
+        __syncthreads();
+        if (tid < a.k) s_ids[tid] = s_top24[tid];
+        if (tid < 16 && a.k + tid < kn) s_near_dev[tid] = s_top24[a.k + tid];
+    } else if (E <= 512) topk_warp(s_sel, E, a.k, s_ids);
     else topk_argmax(s_sel, E, a.k, s_ids, s_bv, s_bi);
     if (kExt && a.rand_seed != 0ull && tid == 0) glmd::random_route_apply(a.rand_seed, (uint32_t) a.layer, *a.d.seq, E, a.k, s_ids, s_p);   // glm-dsa B15.7
     ROUTE_MARK(1);   // the top k
@@ -4616,6 +4627,10 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             const bool on = i < a.k;
             dr->ids[i] = on ? s_ids[i] : 0;
             dr->promo_ptr[i] = on ? s_pp[i] : 0ull;
+        } else if (tid >= 64 && tid < 80) {
+            const int j = tid - 64;
+            const int ne = s_near_dev[j];
+            dr->near_ids[j] = (ne >= 0 && ne < E) ? (uint16_t) ne : (uint16_t) 0xffffu;
         }
         if (a.prof != nullptr && tid == 0) atomicAdd(a.prof + 15, 1ull);
         return;

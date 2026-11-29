@@ -307,6 +307,7 @@ struct DevRouteRec {
     unsigned int skip_mask;
     int ids[8];
     unsigned long long promo_ptr[8];
+    uint16_t near_ids[16];
 };
 constexpr int kAttnPfMax = 3;
 /// Self-layer attention-overlapped prefetch state (device memory, single instance per GPU).

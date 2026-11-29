@@ -1046,7 +1046,15 @@ struct Glm5Model::FastState {
     float ema_g_fast = 0.80f;    // fast decay factor per token
     float ema_g_slow = 0.98f;    // slow decay factor per token
     float ema_w_fast = 0.70f;    // fast component weight
+    float near_wf = 0.0f;        // MAYA_GLM_NEAR_WF: fast-EMA credit for near-miss ranks 8..23
+    float near_ws = 0.0f;        // MAYA_GLM_NEAR_WS: slow-EMA credit for near-miss ranks 8..23
+    int near_k = 16;             // MAYA_GLM_NEAR_K: number of near-miss ranks (0..16)
+    float markov_w = 0.0f;       // MAYA_GLM_MARKOV_W: online t-1 -> t transition prediction weight
+    float cooc_w = 0.0f;         // MAYA_GLM_COOC_W: online same-token co-occurrence prediction weight
+    float markov_decay = 0.96f;  // MAYA_GLM_MARKOV_DECAY: decay factor per active row
     std::vector<float> ema_fast, ema_slow;   // [n_keys]
+    std::vector<float> markov_mat, cooc_mat; // [NL * NE * NE] flat L3-resident transition/co-occurrence matrices
+    std::vector<int> prev_route_ids, curr_route_ids; // [NL * 8]
     std::vector<uint8_t> ema_routed;         // [n_layers] routed since last boundary
     unsigned int* dheat_h = nullptr;         // pinned [n_keys] quantized Dual-EMA heat
     gf::SoftVictim* soft_vic_h = nullptr;    // pinned [n_layers * kSoftVictims]
