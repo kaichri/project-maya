@@ -1322,6 +1322,60 @@ template<> __device__ __forceinline__ float dwk<11>(const uint8_t* row, int kbx,
     }
     return __half2float(b->d) * sumf;
 }
+struct XK5 {
+    int u[4];
+    int dot2[2];
+    float d8[2];
+};
+__device__ __forceinline__ XK5 load_xk5(const block_q8_1* bq8_1, int iqs) {
+    XK5 v;
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int q8_off = (iqs / 2) % 4;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const block_q8_1* bq8i = bq8_1 + bq8_offset + i;
+        v.d8[i] = __low2float(bq8i->ds);
+        const int* q8 = (const int*) bq8i->qs + q8_off;
+        v.u[2 * i] = q8[0];
+        v.u[2 * i + 1] = q8[4];
+        v.dot2[i] = __dp4a(0x01010101, v.u[2 * i], __dp4a(0x01010101, v.u[2 * i + 1], 0));
+    }
+    return v;
+}
+__device__ __forceinline__ float dwk5(const uint8_t* row, int kbx, int iqs, const XK5& x) {
+    const block_q5_K* bq5 = (const block_q5_K*) row + kbx;
+    const int bq8_offset = 2 * ((iqs / 2) / 4);
+    const int q8_off = (iqs / 2) % 4;
+    const int* ql = (const int*) (bq5->qs + 16 * bq8_offset + 4 * q8_off);
+    const int* qh = (const int*) (bq5->qh + 4 * q8_off);
+    const int vl0 = ql[0], vl1 = ql[4];
+    const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+    const uint16_t* scales = (const uint16_t*) bq5->scales;
+    const int j = bq8_offset / 2;
+    const int jm = j & 1;
+    const uint32_t s0 = scales[jm], s2 = scales[jm + 2], s4 = scales[jm + 4];
+    const uint32_t hi = uint32_t(-int32_t(j >= 2));
+    uint16_t aux[2];
+    aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+    const uint8_t* sc = (const uint8_t*) aux;
+    const uint8_t* m = sc + 2;
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vl0i = (vl0 >> (4 * i)) & 0x0f0f0f0f;
+        const int vl1i = (vl1 >> (4 * i)) & 0x0f0f0f0f;
+        const int vh0i = ((vh0 >> i) << 4) & 0x10101010;
+        const int vh1i = ((vh1 >> i) << 4) & 0x10101010;
+        const int v0i = vl0i | vh0i;
+        const int v1i = vl1i | vh1i;
+        const int dot1 = __dp4a(v0i, x.u[2 * i], __dp4a(v1i, x.u[2 * i + 1], 0));
+        sumf_d += x.d8[i] * (dot1 * sc[i]);
+        sumf_m += x.d8[i] * (x.dot2[i] * m[i]);
+    }
+    const float2 dm5f = __half22float2(bq5->dm);
+    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+}
 // (SG: sm_60's sign table st - sm60_sign_on<T> types only)
 template<int T, int NR, bool SG = false>
 __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block_q8_1* x, int n_in, int lane,
@@ -1338,9 +1392,15 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block
 #pragma unroll
             for (int r = 0; r < NR; ++r) acc[r] += dwk<T>(rows[r], kbx, iqs, xk);
         }
-    } else if constexpr (T == 8 || T == 12 || T == 13 || T == 14) {
-        // Q4_K / Q5_K / Q6_K experts (K-quant GGUFs other than Maya's): no shared-activation form yet - each row
-        // takes the dense GEMV's dot (row_dot), the activation re-read per row
+    } else if constexpr (T == 13) {
+        for (int k = lane; k < nb * Fm::ipb; k += 32) {
+            const int kbx = k / Fm::ipb, iqs = Fm::step * (k % Fm::ipb);
+            const XK5 xk5 = load_xk5(x + kbx * (Fm::qk / 32), iqs);
+#pragma unroll
+            for (int r = 0; r < NR; ++r) acc[r] += dwk5(rows[r], kbx, iqs, xk5);
+        }
+    } else if constexpr (T == 8 || T == 12 || T == 14) {
+        // Q4_K / Q6_K / Q8_0 experts: each row takes the dense GEMV's dot (row_dot)
         for (int k = lane; k < nb * Fm::ipb; k += 32) {
             const int kbx = k / Fm::ipb, iqs = Fm::step * (k % Fm::ipb);
 #pragma unroll
@@ -4470,7 +4530,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         for (int r = 0; r < a.k; ++r) active |= (s_ids[r] == s_sv[j].exp_id);
                     }
                     if (active) continue;
-                    const bool ok = s_sv[j].exp_id < 0
+                    const bool ok = (s_sv[j].exp_id < 0 || a.d.soft_uncond)
                                         ? true
                                         : (a.d.dual_ema ? (sc > s_sv[j].score)
                                                         : (a.promote_min <= 1 || sc >= (unsigned int) a.promote_min));
@@ -4952,8 +5012,8 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
     if (a.hc_mode > 0 && a.R_old != nullptr && a.comb != nullptr && a.hc_ffn_base != nullptr && a.ffn_norm != nullptr &&
         a.x_buf != nullptr) {
         const int E = a.n_embd;
-        const int gtid = bid * 256 + tid;
-        const int gtot = G * 256;
+        const int gtid = bid * (int) blockDim.x + tid;
+        const int gtot = G * (int) blockDim.x;
         if (a.hc_mode >= 2 && a.hc_ffn_fn != nullptr && a.hc_ffn_scale != nullptr) {
             // Exact hc_ffn pre[0..3] on R_no_attn = comb @ R_old
             float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f, ssR = 0.0f;
@@ -5081,8 +5141,9 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
     }
 
     // Phase 1: Router GEMV across all G * 8 warps (288 rows -> ~2-3 rows/warp)
-    const int gwarp = bid * 8 + warp;
-    const int twarps = G * 8;
+    const int nwarps = (int) (blockDim.x >> 5);
+    const int gwarp = bid * nwarps + warp;
+    const int twarps = G * nwarps;
     for (int row = gwarp; row < a.n_expert; row += twarps) {
         float s = 0.0f;
         if (a.router_type == kTypeBF16) {
@@ -5350,6 +5411,18 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
         const uint4* s = (const uint4*) src;
         uint4* t = (uint4*) d.plan_ptr[i];
         for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
+            t[j] = s[j];
+    }
+}
+
+__global__ void __launch_bounds__(256) moe_fetch_range_kernel(MoeDev d, int k, size_t off16, size_t end16) {
+    for (int i = 0; i < k; ++i) {
+        const unsigned long long src = d.fetch_src[i];
+        if (src == 0ull) continue;
+        const uint4* s = (const uint4*) src;
+        uint4* t = (uint4*) d.plan_ptr[i];
+        for (size_t j = off16 + blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < end16;
+             j += (size_t) gridDim.x * blockDim.x)
             t[j] = s[j];
     }
 }
@@ -7881,7 +7954,7 @@ void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s) {
 }
 
 void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s) {
-    moe_attn_pf_d2d_kernel<<<128, 256, 0, s>>>(apf, k, (blob_bytes + 15) / 16);
+    moe_attn_pf_d2d_kernel<<<170, 256, 0, s>>>(apf, k, (blob_bytes + 15) / 16);
     launch_check("moe_attn_pf_d2d");
 }
 
@@ -7908,8 +7981,8 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
     if (a.hc_mode > 0 && a.R_old != nullptr && a.comb != nullptr && a.hc_ffn_base != nullptr && a.ffn_norm != nullptr &&
         a.x_buf != nullptr) {
         const int E = a.n_embd;
-        const int gtid = bid * 256 + tid;
-        const int gtot = G * 256;
+        const int gtid = bid * (int) blockDim.x + tid;
+        const int gtot = G * (int) blockDim.x;
         if (a.hc_mode >= 2 && a.hc_ffn_fn != nullptr && a.hc_ffn_scale != nullptr) {
             float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f, ssR = 0.0f;
             float cmat[16];
@@ -8031,8 +8104,9 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
         logit_scale = s_scale;
     }
 
-    const int gwarp = bid * 8 + warp;
-    const int twarps = G * 8;
+    const int nwarps = (int) (blockDim.x >> 5);
+    const int gwarp = bid * nwarps + warp;
+    const int twarps = G * nwarps;
     for (int row = gwarp; row < a.n_expert; row += twarps) {
         float s = 0.0f;
         if (a.router_type == kTypeBF16) {
@@ -8152,7 +8226,12 @@ void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
 }
 
 void moe_attn_pf_hc_plan(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
-    moe_attn_pf_hc_plan_kernel<<<std::max(1, std::min(64, blocks)), 256, 0, s>>>(a);
+    if (blocks >= 144)
+        moe_attn_pf_hc_plan_kernel<<<144, 64, 0, s>>>(a);
+    else if (blocks >= 72)
+        moe_attn_pf_hc_plan_kernel<<<72, 128, 0, s>>>(a);
+    else
+        moe_attn_pf_hc_plan_kernel<<<std::max(1, std::min(64, blocks)), 256, 0, s>>>(a);
     launch_check("moe_attn_pf_hc_plan");
 }
 
@@ -8196,6 +8275,23 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
     const int blocks = blocks_env > 0 ? std::min(blocks_env, sms) : sms;
     moe_fetch_kernel<<<blocks, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch");
+}
+
+void moe_fetch_range(const MoeDev& d, int k, size_t off_bytes, size_t end_bytes, cudaStream_t s) {
+    static int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0) sms = 80;
+    }
+    static const int blocks_env = [] {
+        const char* v = getenv("MAYA_GLM_FETCH_BLOCKS");
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+    }();
+    const int blocks = blocks_env > 0 ? std::min(blocks_env, sms) : sms;
+    moe_fetch_range_kernel<<<blocks, 256, 0, s>>>(d, k, off_bytes / 16, (end_bytes + 15) / 16);
+    launch_check("moe_fetch_range");
 }
 
 void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {

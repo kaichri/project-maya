@@ -1368,6 +1368,12 @@ bool Glm5Model::fast_setup(std::string& err) {
             F->bnd_overlap = std::atoi(bnd_ov) != 0;
         if (const char* sg = getenv("MAYA_GLM_SEG_GRAPH"))
             F->seg_graph = std::atoi(sg) != 0;
+        if (const char* sf = getenv("MAYA_GLM_SPLIT_FETCH"))
+            F->split_fetch = std::atoi(sf) != 0;
+        if (const char* su = getenv("MAYA_GLM_SOFT_UNCOND"))
+            F->soft_uncond = std::atoi(su) != 0;
+        if (const char* apb = getenv("MAYA_GLM_APF_PLAN_BLOCKS"))
+            F->apf_plan_blocks = std::max(1, std::min(144, std::atoi(apb)));
         const int apf_slots = std::max(F->attn_pf_n, F->attn_pf_dsa_n);
         if (apf_slots > 0) {
             F->apf_stage_stride = sstride;
@@ -2136,8 +2142,9 @@ bool Glm5Model::fast_setup(std::string& err) {
                 std::memset(F->soft_vic_h, 0, sv_bytes);
                 cudaMemset(F->soft_vic_d, 0, sv_bytes);
                 F->md.soft_vic = F->soft_vic_d;
-                std::fprintf(stderr, "glm fast: CUDA%d soft-spare mode enabled (100%% live VRAM slots, %d victims/layer)\n",
-                             dev_, gf::kSoftVictims);
+                F->md.soft_uncond = F->soft_uncond;
+                std::fprintf(stderr, "glm fast: CUDA%d soft-spare mode enabled (100%% live VRAM slots, %d victims/layer, uncond=%d)\n",
+                             dev_, gf::kSoftVictims, (int) F->soft_uncond);
             }
             const char* dr_env = getenv("MAYA_GLM_DEV_ROUTE");
             F->dev_route_on = (dr_env != nullptr && std::atoi(dr_env) != 0) &&
@@ -7852,15 +7859,26 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         if (!use_dev_route) ++F->expected;
         else F->dev_route_pending = true;
         // Branch A: launch PCIe fetch asynchronously on F->ps (unless Copy Engine is handling it via fast_service)
+        const bool do_split = F->split_fetch && md.resident_copy_done == nullptr && Ly.down_off > 0 && Ly.down_off < Ly.blob;
         if (md.resident_copy_done == nullptr) {
             cudaEventRecord(F->ev_pred, s);
             cudaStreamWaitEvent(F->ps, F->ev_pred, 0);
-            gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ps);
-            if (!Ly.recr && md.apf != nullptr && F->attn_pf_dsa_n > 0)
-                gf::moe_attn_pf_wait_dsa(md.apf, F->ps);
-            cudaEventRecord(F->ev_pf, F->ps);
+            if (do_split) {
+                // Component-wise fetch: transfer Gate+Up [0, down_off) first so moe_gate_up(phase 2) overlaps with Down!
+                gf::moe_fetch_range(md, g.n_exp_used, 0, Ly.down_off, F->ps);
+                if (!Ly.recr && md.apf != nullptr && F->attn_pf_dsa_n > 0)
+                    gf::moe_attn_pf_wait_dsa(md.apf, F->ps);
+                cudaEventRecord(F->ev_pf2, F->ps);
+                gf::moe_fetch_range(md, g.n_exp_used, Ly.down_off, Ly.blob, F->ps);
+                cudaEventRecord(F->ev_pf, F->ps);
+            } else {
+                gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ps);
+                if (!Ly.recr && md.apf != nullptr && F->attn_pf_dsa_n > 0)
+                    gf::moe_attn_pf_wait_dsa(md.apf, F->ps);
+                cudaEventRecord(F->ev_pf, F->ps);
+            }
             if (md.apf != nullptr) {
-                // Deferred VRAM-to-VRAM promote runs on F->ps AFTER ev_pf (concurrent with Phase 2 compute!)
+                // Deferred VRAM-to-VRAM promote runs on F->ps AFTER ev_pf (concurrent with Phase 2 down!)
                 gf::moe_attn_pf_d2d(md.apf, g.n_exp_used, Ly.blob, F->ps);
                 cudaEventRecord(F->ev_d2d, F->ps);
             }
@@ -7877,20 +7895,34 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         md.down_phase = 1;
         gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
         if (F->prof_on) F->mark("moe_down_res");
-        // Join: wait for fetched experts to arrive
-        if (md.resident_copy_done != nullptr)
-            gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
-        else
+        // Join & Phase 2:
+        if (do_split) {
+            cudaStreamWaitEvent(s, F->ev_pf2, 0);
+            if (F->prof_on) F->mark("moe_fetch_gu_join");
+            md.gate_phase = 2;
+            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
+                            nullptr, 0, nullptr, 0, nullptr, s);
+            if (F->prof_on) F->mark("moe_gate_fetch");
             cudaStreamWaitEvent(s, F->ev_pf, 0);
-        if (F->prof_on) F->mark("moe_fetch_join");
-        // Phase 2: fetched experts + bit-exact ordered combine
-        md.gate_phase = 2;
-        gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
-                        nullptr, 0, nullptr, 0, nullptr, s);
-        if (F->prof_on) F->mark("moe_gate_fetch");
-        md.down_phase = 2;
-        gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
-        if (F->prof_on) F->mark("moe_down_fetch");
+            if (F->prof_on) F->mark("moe_fetch_dn_join");
+            md.down_phase = 2;
+            gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+            if (F->prof_on) F->mark("moe_down_fetch");
+        } else {
+            if (md.resident_copy_done != nullptr)
+                gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
+            else
+                cudaStreamWaitEvent(s, F->ev_pf, 0);
+            if (F->prof_on) F->mark("moe_fetch_join");
+            // Phase 2: fetched experts + bit-exact ordered combine
+            md.gate_phase = 2;
+            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
+                            nullptr, 0, nullptr, 0, nullptr, s);
+            if (F->prof_on) F->mark("moe_gate_fetch");
+            md.down_phase = 2;
+            gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+            if (F->prof_on) F->mark("moe_down_fetch");
+        }
         if (md.resident_copy_done == nullptr && md.apf != nullptr)
             cudaStreamWaitEvent(s, F->ev_d2d, 0);
         if (cpu_wait && md.cpu_seq != nullptr) {
@@ -8267,8 +8299,13 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 fa.min_margin = F->attn_pf_margin;
                 fa.min_margin2 = F->attn_pf_margin2;
                 fa.is_dsa = !Ly.recr;
-                gf::moe_attn_pf_hc_plan(fa, 36, s);
+                gf::moe_attn_pf_hc_plan(fa, F->apf_plan_blocks, s);
                 cudaEventRecord(F->ev_pred2, s);
+#if defined(_WIN32)
+                if (!Ly.recr) {
+                    if (cudaStreamQuery(s) == cudaErrorNotReady) cudaGetLastError();
+                }
+#endif
                 cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
                 gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
                 if (!Ly.recr) {

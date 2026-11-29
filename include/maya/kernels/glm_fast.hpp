@@ -289,7 +289,7 @@ void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq,
 // array (tab at [0, N), rtab at [N, 2N), spares at [2N, 2N + n_layers * kSpares)) so a single update
 // kernel applies the host's between-token edits.
 constexpr int kSpares = 3;
-constexpr int kSoftVictims = 6;
+constexpr int kSoftVictims = 8;
 /// A soft-spare candidate: stays live and hittable in `tab` until moe_route_kernel overwrites it in place.
 /// exp_id < 0 means a kFree slot (no eviction needed, score == 0).
 struct SoftVictim {
@@ -358,6 +358,7 @@ struct MoeDev {
     AttnPfState* apf = nullptr;        // self-layer attention-overlapped prefetch state (nullptr: off)
     bool dual_ema = false;             // dcnt[] holds host-uploaded quantized Dual-EMA heat (scale 1024)
     bool ema_rank_w = true;            // weight EMA increment by router rank 0..7
+    bool soft_uncond = false;          // admit misses into coldest soft-victim without score > victim gate
     unsigned long long* pf_src = nullptr;      // [8] the NEXT layer's predicted experts being prefetched: source,
     unsigned long long* pf_dst = nullptr;      // [8] ... their (claimed spare) slot,
     int* pf_n = nullptr;                       // ... and how many (the side-stream fetch kernel reads these)
@@ -587,6 +588,7 @@ void moe_pf_wait(const unsigned int* need, const unsigned int* flag, cudaStream_
 void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+void moe_fetch_range(const MoeDev& d, int k, size_t off_bytes, size_t end_bytes, cudaStream_t s);
 void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no

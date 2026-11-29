@@ -1091,6 +1091,9 @@ struct Glm5Model::FastState {
     bool bnd_overlap = false;                // MAYA_GLM_BND_OVERLAP=1: hide fast_boundary behind Dense L0..2
     bool bnd_deferred = false;               // true when current token deferred fast_boundary past embed+L0..2
     bool seg_graph = false;                  // MAYA_GLM_SEG_GRAPH=1: capture contiguous KDA/dense triplets in 1 graph
+    bool split_fetch = false;                // MAYA_GLM_SPLIT_FETCH=1: fetch gate+up first, overlap moe_gate_up(p2) with down fetch
+    bool soft_uncond = false;                // MAYA_GLM_SOFT_UNCOND=1: unconditional soft-victim admission
+    int apf_plan_blocks = 72;                // MAYA_GLM_APF_PLAN_BLOCKS: blocks for barrier-free moe_attn_pf_hc_plan (36/72/144)
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)
