@@ -1359,7 +1359,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         if (const char* aprs = getenv("MAYA_GLM_ATTN_PF_RESCALE"))
             F->attn_pf_rescale = std::atoi(aprs) != 0;
         if (const char* apf = getenv("MAYA_GLM_ATTN_PF_FUSED"))
-            F->attn_pf_fused = std::atoi(apf) != 0;
+            F->attn_pf_fused = std::max(0, std::min(2, std::atoi(apf)));
         if (const char* aphc = getenv("MAYA_GLM_ATTN_PF_HC"))
             F->attn_pf_hc = std::max(0, std::min(2, std::atoi(aphc)));
         if (const char* apdg = getenv("MAYA_GLM_ATTN_PF_DIAG"))
@@ -8232,7 +8232,52 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         const int npf_layer = (apf_active && Ly.moe && !Ly.exl3) ? (Ly.recr ? F->attn_pf_n : F->attn_pf_dsa_n) : 0;
         if (npf_layer > 0) {
             const float* nr = F->attn_pf_rescale ? (F->apf_ratios + (size_t) il * (size_t) g.n_embd) : nullptr;
-            if (F->attn_pf_fused) {
+            if (F->attn_pf_fused >= 2) {
+                // Barrier-free split mode: run 36-block HC=2 + Router + Plan uncontested on stream s (~10 us on 170 free SMs),
+                // then fork zero-barrier moe_attn_pf_copy onto high-priority F->ps so mv_kernel_t NEVER stalls a grid barrier!
+                const bool use_hc = F->attn_pf_hc > 0 && Ly.hc_ffn_base != nullptr && Ly.ffn_norm != nullptr && g.hc == 4;
+                gf::AttnPfFusedArgs fa{};
+                fa.router_w = Ly.router_w;
+                fa.router_type = Ly.router_type;
+                fa.x = F->x;
+                fa.norm_ratio = nr;
+                fa.x_buf = F->apf_x;
+                fa.R_old = Rc;
+                fa.comb = F->comb;
+                fa.hc_ffn_fn = Ly.hc_ffn_fn;
+                fa.hc_ffn_scale = Ly.hc_ffn_scale;
+                fa.hc_ffn_base = Ly.hc_ffn_base;
+                fa.ffn_norm = Ly.ffn_norm;
+                fa.norm_eps = g.norm_eps;
+                fa.hc_eps = g.hc_eps;
+                fa.hc_mode = use_hc ? F->attn_pf_hc : 0;
+                fa.n_embd = g.n_embd;
+                fa.n_expert = g.n_expert;
+                fa.k = g.n_exp_used;
+                fa.layer = il;
+                fa.logits_out = F->plog;
+                fa.bias = Ly.router_bias;
+                fa.d = F->md;
+                fa.stage_base = (unsigned long long) F->apf_stage;
+                fa.stage_stride = F->apf_stage_stride;
+                fa.blob_bytes = Ly.blob;
+                fa.max_pf = npf_layer;
+                fa.pf_rank = (!Ly.recr && F->attn_pf_dsa_rank > 0) ? F->attn_pf_dsa_rank : F->attn_pf_rank;
+                fa.pf_rank2 = F->attn_pf_rank2;
+                fa.min_margin = F->attn_pf_margin;
+                fa.min_margin2 = F->attn_pf_margin2;
+                fa.is_dsa = !Ly.recr;
+                gf::moe_attn_pf_hc_plan(fa, 36, s);
+                cudaEventRecord(F->ev_pred2, s);
+                cudaStreamWaitEvent(F->ps, F->ev_pred2, 0);
+                gf::moe_attn_pf_copy(F->apf_d, Ly.blob, F->attn_pf_blocks, F->ps);
+                if (!Ly.recr) {
+                    gf::moe_attn_pf_mark_done(F->apf_d, F->ps);
+#if defined(_WIN32)
+                    if (cudaStreamQuery(F->ps) == cudaErrorNotReady) cudaGetLastError();
+#endif
+                }
+            } else if (F->attn_pf_fused == 1) {
                 const bool use_hc = F->attn_pf_hc > 0 && Ly.hc_ffn_base != nullptr && Ly.ffn_norm != nullptr && g.hc == 4;
                 if (use_hc) {
                     // Copy 64 B comb matrix so hc_ffn never races comb even under WDDM scheduling!

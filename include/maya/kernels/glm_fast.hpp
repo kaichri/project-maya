@@ -578,6 +578,7 @@ struct AttnPfFusedArgs {
     bool is_dsa = false;
 };
 void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s);
+void moe_attn_pf_hc_plan(const AttnPfFusedArgs& a, int blocks, cudaStream_t s);
 /// MAYA_GLM_PF_CE: need = (this route prefetched anything) ? its seq : 0 - read after the route, on its stream
 void moe_pf_need(const MoeDev& d, unsigned int* need, cudaStream_t s);
 /// MAYA_GLM_PF_CE: hold the stream until flag reaches need (no-op for need 0; gives up after ~25 s)

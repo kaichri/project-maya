@@ -7885,9 +7885,275 @@ void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStrea
     launch_check("moe_attn_pf_d2d");
 }
 
+// Barrier-free split mode (MAYA_GLM_ATTN_PF_FUSED=2): runs HC=2 + Router + Plan uncontested on stream s
+// with 32 blocks (~10 us on 170 free SMs), then forks completely barrier-free moe_attn_pf_copy onto F->ps
+// so mv_kernel_t can NEVER stall an inter-block grid barrier!
+__global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRID_CONSTANT AttnPfFusedArgs a) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid = blockIdx.x;
+    const int G = gridDim.x;
+    AttnPfState* apf = a.d.apf;
+    if (apf == nullptr) return;
+
+    __shared__ float s_red[8];
+    __shared__ float s_ws[4];
+    __shared__ float s_scale;
+
+    const float* px = a.x;
+    const float* nr = a.norm_ratio;
+    float logit_scale = 1.0f;
+
+    if (a.hc_mode > 0 && a.R_old != nullptr && a.comb != nullptr && a.hc_ffn_base != nullptr && a.ffn_norm != nullptr &&
+        a.x_buf != nullptr) {
+        const int E = a.n_embd;
+        const int gtid = bid * 256 + tid;
+        const int gtot = G * 256;
+        if (a.hc_mode >= 2 && a.hc_ffn_fn != nullptr && a.hc_ffn_scale != nullptr) {
+            float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f, ssR = 0.0f;
+            float cmat[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) cmat[i] = a.comb[i];
+            for (int e = gtid; e < E; e += gtot) {
+                const float r0 = a.R_old[0 * E + e];
+                const float r1 = a.R_old[1 * E + e];
+                const float r2 = a.R_old[2 * E + e];
+                const float r3 = a.R_old[3 * E + e];
+                float rn[4];
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    const float v = cmat[d * 4 + 0] * r0 + cmat[d * 4 + 1] * r1 + cmat[d * 4 + 2] * r2 +
+                                    cmat[d * 4 + 3] * r3;
+                    rn[d] = v;
+                    ssR += v * v;
+                }
+                const size_t stride_m = (size_t) 4 * (size_t) E;
+#pragma unroll
+                for (int d = 0; d < 4; ++d) {
+                    const size_t off = (size_t) d * (size_t) E + (size_t) e;
+                    sm0 += __uint_as_float((uint32_t) a.hc_ffn_fn[0 * stride_m + off] << 16) * rn[d];
+                    sm1 += __uint_as_float((uint32_t) a.hc_ffn_fn[1 * stride_m + off] << 16) * rn[d];
+                    sm2 += __uint_as_float((uint32_t) a.hc_ffn_fn[2 * stride_m + off] << 16) * rn[d];
+                    sm3 += __uint_as_float((uint32_t) a.hc_ffn_fn[3 * stride_m + off] << 16) * rn[d];
+                }
+            }
+            float vals[5] = {sm0, sm1, sm2, sm3, ssR};
+            __shared__ float sb[5];
+            for (int k = 0; k < 5; ++k) {
+                float v = block_sum(vals[k], s_red);
+                if (tid == 0) sb[k] = v;
+                __syncthreads();
+            }
+            __shared__ unsigned int s_slot1;
+            if (tid == 0) {
+                const unsigned int prev_gen = *(volatile unsigned int*) &apf->hc_gen1;
+                const unsigned int slot = (prev_gen / (unsigned int) G) & 1u;
+                s_slot1 = slot;
+                for (int k = 0; k < 5; ++k) atomicAdd(&apf->hc_red[slot][k], sb[k]);
+                __threadfence();
+                const unsigned int tk = atomicAdd(&apf->hc_bar1, 1u) + 1u;
+                const unsigned int target = ((tk - 1u) / (unsigned int) G + 1u) * (unsigned int) G;
+                if (tk == target) {
+                    for (int k = 0; k < 5; ++k) apf->hc_red[slot ^ 1u][k] = 0.0f;
+                    __threadfence();
+                    *(volatile unsigned int*) &apf->hc_gen1 = target;
+                } else {
+                    while (*(volatile unsigned int*) &apf->hc_gen1 < target) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                        __nanosleep(20);
+#endif
+                    }
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const unsigned int slot = s_slot1;
+                const float invR = rsqrtf(apf->hc_red[slot][4] / (float) (4 * E) + a.norm_eps);
+                const float sc0 = a.hc_ffn_scale[0];
+                float pre[4];
+                for (int d = 0; d < 4; ++d) {
+                    const float z = apf->hc_red[slot][d] * invR * sc0 + a.hc_ffn_base[d];
+                    pre[d] = 1.0f / (1.0f + expf(-z)) + a.hc_eps;
+                }
+                for (int s = 0; s < 4; ++s) {
+                    float w = 0.0f;
+                    for (int d = 0; d < 4; ++d) w += pre[d] * a.comb[d * 4 + s];
+                    s_ws[s] = w;
+                }
+            }
+            __syncthreads();
+        } else {
+            if (tid == 0) {
+                float pre[4];
+                for (int d = 0; d < 4; ++d)
+                    pre[d] = 1.0f / (1.0f + expf(-a.hc_ffn_base[d])) + a.hc_eps;
+                for (int s = 0; s < 4; ++s) {
+                    float w = 0.0f;
+                    for (int d = 0; d < 4; ++d) w += pre[d] * a.comb[d * 4 + s];
+                    s_ws[s] = w;
+                }
+            }
+            __syncthreads();
+        }
+        const float w0 = s_ws[0], w1 = s_ws[1], w2 = s_ws[2], w3 = s_ws[3];
+        float ss2 = 0.0f;
+        for (int e = gtid; e < E; e += gtot) {
+            const float raw = w0 * a.R_old[0 * E + e] + w1 * a.R_old[1 * E + e] + w2 * a.R_old[2 * E + e] +
+                              w3 * a.R_old[3 * E + e];
+            ss2 += raw * raw;
+            a.x_buf[e] = raw * a.ffn_norm[e];
+        }
+        ss2 = block_sum(ss2, s_red);
+        if (tid == 0) {
+            const unsigned int prev_gen = *(volatile unsigned int*) &apf->hc_gen2;
+            const unsigned int slot = (prev_gen / (unsigned int) G) & 1u;
+            atomicAdd(&apf->hc_red[slot][5], ss2);
+            __threadfence();
+            const unsigned int tk = atomicAdd(&apf->hc_bar2, 1u) + 1u;
+            const unsigned int target = ((tk - 1u) / (unsigned int) G + 1u) * (unsigned int) G;
+            if (tk == target) {
+                apf->hc_red[slot ^ 1u][5] = 0.0f;
+                __threadfence();
+                *(volatile unsigned int*) &apf->hc_gen2 = target;
+            } else {
+                while (*(volatile unsigned int*) &apf->hc_gen2 < target) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    __nanosleep(20);
+#endif
+                }
+            }
+            s_scale = rsqrtf(apf->hc_red[slot][5] / (float) E + a.norm_eps);
+        }
+        __syncthreads();
+        px = a.x_buf;
+        nr = nullptr;
+        logit_scale = s_scale;
+    }
+
+    const int gwarp = bid * 8 + warp;
+    const int twarps = G * 8;
+    for (int row = gwarp; row < a.n_expert; row += twarps) {
+        float s = 0.0f;
+        if (a.router_type == kTypeBF16) {
+            if (nr == nullptr) {
+                s = row_dot_bf16((const uint16_t*) a.router_w + (size_t) row * a.n_embd, px, a.n_embd, lane);
+            } else {
+                const uint4* r8 = (const uint4*) ((const uint16_t*) a.router_w + (size_t) row * a.n_embd);
+                const float4* x4 = (const float4*) px;
+                const float4* nr4 = (const float4*) nr;
+                for (int k = lane; k < a.n_embd / 8; k += 32) {
+                    const uint4 w = r8[k];
+                    const float4 xa = x4[2 * k], xb = x4[2 * k + 1];
+                    const float4 ra = nr4[2 * k], rb = nr4[2 * k + 1];
+                    s += __uint_as_float(w.x << 16) * (xa.x * ra.x) +
+                         __uint_as_float(w.x & 0xffff0000u) * (xa.y * ra.y) +
+                         __uint_as_float(w.y << 16) * (xa.z * ra.z) +
+                         __uint_as_float(w.y & 0xffff0000u) * (xa.w * ra.w) +
+                         __uint_as_float(w.z << 16) * (xb.x * rb.x) +
+                         __uint_as_float(w.z & 0xffff0000u) * (xb.y * rb.y) +
+                         __uint_as_float(w.w << 16) * (xb.z * rb.z) +
+                         __uint_as_float(w.w & 0xffff0000u) * (xb.w * rb.w);
+                }
+                s = warp_sum(s);
+            }
+        } else if (a.router_type == kTypeF32) {
+            if (nr == nullptr) {
+                s = row_dot_f32((const float*) a.router_w + (size_t) row * a.n_embd, px, a.n_embd, lane);
+            } else {
+                const float4* r4 = (const float4*) ((const float*) a.router_w + (size_t) row * a.n_embd);
+                const float4* x4 = (const float4*) px;
+                const float4* nr4 = (const float4*) nr;
+                for (int k = lane; k < a.n_embd / 4; k += 32) {
+                    const float4 w = r4[k], xv = x4[k], rv = nr4[k];
+                    s += w.x * (xv.x * rv.x) + w.y * (xv.y * rv.y) + w.z * (xv.z * rv.z) + w.w * (xv.w * rv.w);
+                }
+                s = warp_sum(s);
+            }
+        }
+        if (lane == 0) a.logits_out[row] = s * logit_scale;
+    }
+
+    __syncthreads();
+    __shared__ unsigned int s_ticket;
+    __shared__ unsigned int s_target;
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int tk = atomicAdd(&apf->bar_cnt, 1u) + 1u;
+        s_ticket = tk;
+        s_target = ((tk - 1u) / (unsigned int) G + 1u) * (unsigned int) G;
+    }
+    __syncthreads();
+    if (s_ticket != s_target) return;   // Early exit for non-last blocks!
+
+    __shared__ float s_sel[512];
+    __shared__ int s_ids[16];
+    __shared__ int bad;
+    if (tid == 0) bad = 0;
+    __syncthreads();
+    for (int e = tid; e < a.n_expert; e += blockDim.x) {
+        const float lg = a.logits_out[e];
+        const float p = 1.0f / (1.0f + expf(-lg));
+        const float sel = a.bias ? p + a.bias[e] : p;
+        s_sel[e] = sel;
+        if (!isfinite(lg) || !isfinite(sel)) atomicMax(&bad, 1);
+    }
+    __syncthreads();
+    if (bad != 0) {
+        if (tid == 0) { apf->n = 0; apf->layer = -1; }
+        return;
+    }
+    const int tk_n = min(a.n_expert, a.k + 1);
+    topk_warp(s_sel, a.n_expert, tk_n, s_ids);
+    __shared__ unsigned long long s_tab[8], s_rtab[8];
+    if (tid < a.k && tid < 8) {
+        const int e = s_ids[tid];
+        const size_t key = (size_t) a.layer * a.n_expert + (size_t) (e >= 0 && e < a.n_expert ? e : 0);
+        s_tab[tid] = a.d.tab[key];
+        s_rtab[tid] = a.d.tab[(size_t) a.d.n_keys + key];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int npf = 0;
+        const int lim1 = min(a.k, a.pf_rank > 0 ? a.pf_rank : a.k);
+        const int lim2 = min(lim1, a.pf_rank2 > 0 ? a.pf_rank2 : lim1);
+        const int cap = min(a.max_pf, kAttnPfMax);
+        const int cut_id = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? s_ids[a.k] : s_ids[a.k - 1];
+        const float cut_sel = (cut_id >= 0 && cut_id < a.n_expert) ? s_sel[cut_id] : 0.0f;
+        for (int i = 0; i < lim1 && npf < cap; ++i) {
+            const int e = s_ids[i];
+            if (e < 0 || e >= a.n_expert) continue;
+            if (s_tab[i] == 0ull && s_rtab[i] != 0ull) {
+                const float margin = s_sel[e] - cut_sel;
+                if (npf == 0) {
+                    if (margin < a.min_margin) continue;
+                } else {
+                    if (i >= lim2 || margin < a.min_margin2) continue;
+                }
+                apf->ids[npf] = e;
+                apf->src[npf] = s_rtab[i];
+                apf->dst[npf] = a.stage_base + (unsigned long long) npf * (unsigned long long) a.stage_stride;
+                ++npf;
+            }
+        }
+        apf->n = npf;
+        if (a.is_dsa && npf > 0) apf->dsa_req_seq = apf->dsa_req_seq + 1u;
+        __threadfence();
+        apf->layer = a.layer;
+        apf->stat_issued += (unsigned long long) npf;
+        apf->stat_layers += 1ull;
+        if (a.layer >= 0 && a.layer < 64) apf->stat_layer_issued[a.layer] += (unsigned long long) npf;
+    }
+}
+
 void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
     moe_attn_pf_fused_kernel<<<std::max(1, std::min(32, blocks)), 256, 0, s>>>(a);
     launch_check("moe_attn_pf_fused");
+}
+
+void moe_attn_pf_hc_plan(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
+    moe_attn_pf_hc_plan_kernel<<<std::max(1, std::min(64, blocks)), 256, 0, s>>>(a);
+    launch_check("moe_attn_pf_hc_plan");
 }
 
 __global__ void moe_pf_need_kernel(const int* pf_n, const unsigned int* seq, unsigned int* need) {

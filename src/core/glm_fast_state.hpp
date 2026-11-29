@@ -1074,7 +1074,7 @@ struct Glm5Model::FastState {
     float attn_pf_margin2 = 0.0f;            // min score margin above 9th expert for 2nd prefetch
     int attn_pf_blocks = 16;                 // SM blocks for side-stream attention prefetch copy
     bool attn_pf_rescale = true;             // rescale F->x by ffn_norm / attn_norm before router prediction
-    bool attn_pf_fused = false;              // MAYA_GLM_ATTN_PF_FUSED=1: fused persistent router+plan+copy kernel
+    int attn_pf_fused = 0;                   // MAYA_GLM_ATTN_PF_FUSED=1: fused on F->ps; 2: 32-blk plan on s + barrier-free copy on F->ps
     int attn_pf_hc = 0;                      // MAYA_GLM_ATTN_PF_HC=0/1/2: HC residual-stream aware prediction
     bool attn_pf_diag = false;               // MAYA_GLM_ATTN_PF_DIAG=1: print per-layer accuracy at teardown
     uint8_t* apf_stage = nullptr;            // device [max(attn_pf_n, attn_pf_dsa_n) * apf_stage_stride]
