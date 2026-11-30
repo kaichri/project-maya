@@ -8056,7 +8056,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         const char* v = getenv("MAYA_GLM_FORK_OVERLAP");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    if (fork_ovl > 0 && F->ram_mirror && !pred && n_ah == 0 && !Ly.exl3 && !F->all_resident && !mtp_dec_ && !dflash_on_) {
+    if (fork_ovl > 0 && F->ram_mirror && !pred && n_ah == 0 && !Ly.exl3 && !F->all_resident && !mtp_dec_) {
         if (!gf::mv(&j[0], 1, s)) { err = "glm fast: router"; return false; }
         if (F->prof_on) F->mark("router_mv");
         gf::MoeDev md = F->md;
@@ -8065,7 +8065,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         md.pf_n = F->pf_n_buf[il & 1];
         md.resident_copy_done = F->resident_copy_done;
         const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
-        const bool use_dev_route = F->dev_route_on && !lane && md.resident_copy_done == nullptr;
+        const bool use_dev_route = F->dev_route_on && !lane && md.resident_copy_done == nullptr && !dflash_on_;
         if (use_dev_route) md.dev_routes = F->dev_routes_d;
         fast_moe_route(il, {F->x, F->xq, F->rlog, nullptr, nullptr, F->ffn}, md, nullptr, false, 0, ah_bias, lane);
         if (F->prof_on) F->mark("moe_route");
@@ -8436,7 +8436,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                                   F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_;
     const bool apf_active = (F->attn_pf_n > 0 || F->attn_pf_dsa_n > 0) && fork_ovl_gl > 0 && F->ram_mirror &&
                             F->max_pf == 0 && F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
-                            F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_ &&
+                            F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ &&
                             F->apf_d != nullptr && F->apf_stage != nullptr;
     F->d2d_pending = false;
     const auto run_layer = [&](int il, bool in_seg_capture = false, int seg_dsa_bucket = -1) -> bool {
@@ -8809,6 +8809,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 while (il1 < l1_ && !is_cap_layer(il1) && F->L[(size_t) il1].recr && ((il1 < g.dense_lead) == is_dense_seg)) ++il1;
             }
             if (il1 - il > 1) {
+                if (F->d2d_pending) {
+                    cudaStreamWaitEvent(s, F->ev_d2d, 0);
+                    F->d2d_pending = false;
+                }
                 bool replayed = false;
                 float *const rc0 = Rc, *const ro0 = Ro;
                 const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc, Ro, F->all_resident, F->win.pipe_t, ablating(),
@@ -8850,12 +8854,23 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             }
         }
         if (graphs && !is_cap_layer(il) && Ly.recr) {
+            if (F->d2d_pending) {
+                cudaStreamWaitEvent(s, F->ev_d2d, 0);
+                F->d2d_pending = false;
+            }
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
             const uint64_t reqs = (Ly.moe && !(dev_route_active && !Ly.exl3)) ? 1 : 0;
-            const auto single_body = [&]() -> bool { return run_layer(il); };
+            const auto single_body = [&]() -> bool {
+                if (!run_layer(il)) return false;
+                if (F->d2d_pending) {
+                    cudaStreamWaitEvent(s, F->ev_d2d, 0);
+                    F->d2d_pending = false;
+                }
+                return true;
+            };
             if (!F->kda_graphs.enqueue(il, key, s, F->expected, reqs, single_body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
                 Rc = rc0;
@@ -8890,6 +8905,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     // keep the convention "the residual lives at state_" for the hop and the head: copy back
     if (Ro != state_)
         cudaMemcpyAsync(state_, Ro, (size_t) g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    if (dflash_on_ && F->d2d_pending) {
+        cudaStreamWaitEvent(s, F->ev_d2d, 0);
+        F->d2d_pending = false;
+    }
     if (F->dev_route_on && F->dev_route_pending) {
         cudaMemcpyAsync(F->dev_routes_h, F->dev_routes_d, F->L.size() * sizeof(gf::DevRouteRec),
                         cudaMemcpyDeviceToHost, s);

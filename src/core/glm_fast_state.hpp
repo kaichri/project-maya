@@ -942,7 +942,7 @@ struct Glm5Model::FastState {
         unsigned long long* grp_ptr2 = nullptr;
         int *grp_start2 = nullptr, *grp_ent2 = nullptr, *n_groups2 = nullptr;
         cudaStream_t fetch_s = nullptr;
-        cudaEvent_t ev_routed = nullptr, ev_fetched = nullptr;
+        cudaEvent_t ev_routed = nullptr, ev_fetched = nullptr, ev_fetched_gu = nullptr;
         gf::MoeWinStats* stats_d = nullptr;         // MAYA_GLM_WIN_STATS=1 device telemetry counters
         float* hc_part = nullptr;           // [tmax][hc_part_n]: each token's own hc partials (win_hc_rows: the
         size_t hc_part_n = 0;               // window's tokens' hyper-connections in one launch, gf::hc_rows)

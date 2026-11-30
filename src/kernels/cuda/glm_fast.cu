@@ -6555,6 +6555,36 @@ __global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long 
     }
 }
 
+__global__ void __launch_bounds__(256) moe_fetch_win_range_kernel(const unsigned long long* fetch_src,
+                                                                  const unsigned long long* plan_ptr,
+                                                                  int n_ent, size_t off16, size_t end16) {
+    __shared__ unsigned long long s_src[128], s_dst[128];
+    __shared__ int s_nf;
+    if (threadIdx.x == 0) {
+        int nf = 0;
+        const int lim = n_ent < 128 ? n_ent : 128;
+        for (int i = 0; i < lim; ++i) {
+            const unsigned long long src = fetch_src[i];
+            if (src != 0ull) {
+                s_src[nf] = src;
+                s_dst[nf] = plan_ptr[i];
+                ++nf;
+            }
+        }
+        s_nf = nf;
+    }
+    __syncthreads();
+    const int nf = s_nf;
+    if (nf == 0) return;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t start = off16 + blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int idx = 0; idx < nf; ++idx) {
+        const uint4* s = (const uint4*) s_src[idx];
+        uint4* t = (uint4*) s_dst[idx];
+        for (size_t j = start; j < end16; j += stride) t[j] = s[j];
+    }
+}
+
 __global__ void __launch_bounds__(256) moe_fetch_range_kernel(MoeDev d, int k, size_t off16, size_t end16) {
     const unsigned int gu_skip = (off16 == 0 && d.apf != nullptr) ? d.apf->gu_hit_mask : 0u;
     for (int i = 0; i < k; ++i) {
@@ -9822,6 +9852,21 @@ void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long
     launch_check("moe_fetch_win");
 }
 
+void moe_fetch_win_range(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                         size_t off_bytes, size_t end_bytes, cudaStream_t s, int max_blocks) {
+    if (end_bytes <= off_bytes || n_ent <= 0) return;
+    static int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0) sms = 80;
+    }
+    const int blocks = (max_blocks > 0 && max_blocks < sms) ? max_blocks : sms;
+    moe_fetch_win_range_kernel<<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, off_bytes / 16, (end_bytes + 15) / 16);
+    launch_check("moe_fetch_win_range");
+}
+
 void moe_fetch_range(const MoeDev& d, int k, size_t off_bytes, size_t end_bytes, cudaStream_t s) {
     static int sms = 0;
     if (sms == 0) {
@@ -10420,19 +10465,23 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
     if (w.do_experts) {
         const int G = w.T * w.k;   // groups at most (the blocks past the real count return at once)
         const dim3 ggu((unsigned) (w.n_ff / GU_ROWS), (unsigned) G), gdn((unsigned) (w.n_embd / DOWN_ROWS), (unsigned) G);
-        switch (gu_type) {
+        if (w.do_gu) {
+            switch (gu_type) {
 #define GLMF_WGU(T)         case T: moe_win_gu_kernel<T><<<ggu, GU_WARPS * 32, 0, s>>>(w); break;
-            GLMF_WGU(16) GLMF_WGU(18) GLMF_WGU(19) GLMF_WGU(23) GLMF_WGU(10) GLMF_WGU(11) GLMF_WGU(17) GLMF_WGU(22)
-            GLMF_WGU(21) GLMF_WGU(29) GLMF_WGU(12) GLMF_WGU(13) GLMF_WGU(14) GLMF_WGU(8)
+                GLMF_WGU(16) GLMF_WGU(18) GLMF_WGU(19) GLMF_WGU(23) GLMF_WGU(10) GLMF_WGU(11) GLMF_WGU(17) GLMF_WGU(22)
+                GLMF_WGU(21) GLMF_WGU(29) GLMF_WGU(12) GLMF_WGU(13) GLMF_WGU(14) GLMF_WGU(8)
 #undef GLMF_WGU
-            default: return false;
+                default: return false;
+            }
         }
-        switch (d_type) {
+        if (w.do_down) {
+            switch (d_type) {
 #define GLMF_WDN(T)         case T: moe_win_down_kernel<T><<<gdn, 256, 0, s>>>(w); break;
-            GLMF_WDN(16) GLMF_WDN(18) GLMF_WDN(19) GLMF_WDN(23) GLMF_WDN(10) GLMF_WDN(11) GLMF_WDN(17) GLMF_WDN(22)
-            GLMF_WDN(21) GLMF_WDN(29) GLMF_WDN(12) GLMF_WDN(13) GLMF_WDN(14) GLMF_WDN(8)
+                GLMF_WDN(16) GLMF_WDN(18) GLMF_WDN(19) GLMF_WDN(23) GLMF_WDN(10) GLMF_WDN(11) GLMF_WDN(17) GLMF_WDN(22)
+                GLMF_WDN(21) GLMF_WDN(29) GLMF_WDN(12) GLMF_WDN(13) GLMF_WDN(14) GLMF_WDN(8)
 #undef GLMF_WDN
-            default: return false;
+                default: return false;
+            }
         }
     }
     if (w.do_combine)

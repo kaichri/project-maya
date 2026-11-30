@@ -534,6 +534,8 @@ struct MoeWin {
     size_t down_off = 0;
     bool pre_grouped = false;
     bool do_experts = true;
+    bool do_gu = true;
+    bool do_down = true;
     bool do_combine = true;
 };
 constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
@@ -680,6 +682,9 @@ void moe_route_win(const MoeRouteWin& a, cudaStream_t s);
 /// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
 void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
                    size_t blob_bytes, cudaStream_t s, int max_blocks = 0);
+/// Batched window component-wise PCIe fetch: copies byte range [off_bytes, end_bytes) for every non-zero fetch_src[i].
+void moe_fetch_win_range(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                         size_t off_bytes, size_t end_bytes, cudaStream_t s, int max_blocks = 0);
 void moe_fetch_range(const MoeDev& d, int k, size_t off_bytes, size_t end_bytes, cudaStream_t s);
 void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
