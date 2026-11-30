@@ -4392,9 +4392,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         if (tab_p == 0ull && a.scr_used != nullptr && a.scr_eid != nullptr) {
             const unsigned int u = *a.scr_used;
             const unsigned int own = (u >> 16) & 0xFFFFu;
-            const int lim = own != 0u ? (a.d.n_scratch < 16 ? a.d.n_scratch : 16)
-                                      : (a.d.n_scratch < 32 ? a.d.n_scratch : 32);
-            const unsigned int active = own != 0u ? (u & own) : u;
+            const int lim = a.d.n_scratch < 16 ? a.d.n_scratch : 16;
+            const unsigned int active = own != 0u ? (u & own) : (u & 0xFFFFu);
             if (active != 0u) {
                 for (int j = 0; j < lim; ++j) {
                     if (((active >> j) & 1u) && a.scr_eid[j] == e) {
@@ -4640,11 +4639,9 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         promo |= 1u << i;
                         s_pp[i] = ptr;
                     } else if (a.scr_used != nullptr) {
-                        // a verify window: a scratch slot no earlier token of the layer took
+                        // a verify window (legacy per-token route): up to 16 scratch slots (bits 16-31 reserved for stagger own mask)
                         const unsigned int u = *a.scr_used;
-                        const unsigned int own = (u >> 16) & 0xFFFFu;
-                        const int lim = own != 0u ? (a.d.n_scratch < 16 ? a.d.n_scratch : 16)
-                                                  : (a.d.n_scratch < 32 ? a.d.n_scratch : 32);
+                        const int lim = a.d.n_scratch < 16 ? a.d.n_scratch : 16;
                         int j = 0;
                         while (j < lim && ((u >> j) & 1u)) ++j;
                         if (j < lim) {
@@ -4653,24 +4650,17 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
-                            // a staggered group (bits 16-31 of the word: its own slots) reuses one of ITS slots: the
-                            // other group's still hold the experts of a layer it has yet to compute - maybe of another
-                            // type, whose garbage can be non-finite, and after a non-finite route every later one is
-                            // refused (the redo too)
-                            int f = i < lim ? i : 0;
-                            if (own != 0u) {
-                                const int n = i % __popc(own);
-                                f = 0;
-                                for (int c = 0; f < 16; ++f)
-                                    if (((own >> f) & 1u) && c++ == n) break;
-                            }
-                            ptr = a.d.scratch[f];
+                            // Skip overwriting an already-claimed scratch slot on doomed attempt 0 (prevents torn-block NaN)
+                            ptr = 0ull;
+                            src = 0ull;
                         }
                     } else {
                         ptr = a.d.scratch[i];
                     }
-                    if (src != 0ull) fetch |= 1u << i;
-                    else mask |= 1u << i;   // only on disk: the host provides the source
+                    if (ptr != 0ull) {
+                        if (src != 0ull) fetch |= 1u << i;
+                        else mask |= 1u << i;   // only on disk: the host provides the source
+                    }
                     if (a.d.direct_ram_weights && src != 0ull && s_pp[i] == 0ull) {
                         ptr = src;    // The RAM slot is still held until the token boundary.
                         src = 0ull;   // No separate staging copy for a scratch miss.
@@ -4719,6 +4709,9 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 if (pick >= 0) {
                     sv_used[pick] = true;
                     ptr = s_sv[pick].ptr;
+                    // Clear global soft_vic slot so a multi-token per_token redo never reuses the same VRAM slot
+                    // without evicting the first promoted expert (which would leave a dangling tab[] after prefill lend_tail!).
+                    a.d.soft_vic[(size_t) a.layer * kSoftVictims + (size_t) pick].ptr = 0ull;
                     if (s_sv[pick].exp_id >= 0)
                         a.d.tab[(size_t) a.layer * E + (size_t) s_sv[pick].exp_id] = 0ull;
                     a.d.tab[(size_t) a.layer * E + (size_t) s_ids[i]] = ptr;
@@ -5086,7 +5079,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
     const size_t lk = (size_t) a.layer * E;
     const int win_n = a.t0 + a.T;
     const bool lane_plan = a.cpu_plan != 0ull && a.skip_from > 0;
-    const unsigned int own_init = (s_u >> 16) & 0xFFFFu;
+    const unsigned int own_init = a.reset_scr ? 0u : ((s_u >> 16) & 0xFFFFu);
     const int scr_lim = own_init != 0u ? (a.md.n_scratch < 16 ? a.md.n_scratch : 16)
                                        : (a.md.n_scratch < 32 ? a.md.n_scratch : 32);
 
@@ -5130,8 +5123,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                 unsigned long long tab_p = a.md.tab[key];
                 if (tab_p == 0ull && a.scr_used != nullptr && a.scr_eid != nullptr) {
                     const unsigned int u = s_u;
-                    const unsigned int own = (u >> 16) & 0xFFFFu;
-                    const unsigned int active = own != 0u ? (u & own) : u;
+                    const unsigned int active = own_init != 0u ? (u & own_init) : u;
                     if (active != 0u) {
                         for (int j = 0; j < scr_lim; ++j) {
                             if (((active >> j) & 1u) && s_scr_eid[j] == e) {
@@ -5216,13 +5208,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
         int next_spare = 0;
         unsigned long long st_pcie = 0ull, st_promos = 0ull, st_scr_used = 0ull, st_ovf = 0ull;
 
-        const auto try_promote = [&](int u) -> bool {
+        const auto try_promote = [&](int u, bool free_only) -> bool {
             const int eid = s_u_eid[u];
             const unsigned int sc = s_u_rc[u];
             if (a.md.soft_vic != nullptr) {
                 int pick = -1;
                 for (int j = 0; j < kSoftVictims; ++j) {
                     if (sv_used[j] || s_sv[j].ptr == 0ull) continue;
+                    if (free_only && s_sv[j].exp_id >= 0) continue;
                     if (is_win_active(s_sv[j].exp_id)) continue;
                     const bool ok = (s_sv[j].exp_id < 0 || a.md.soft_uncond)
                                         ? true
@@ -5248,6 +5241,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                 }
                 return false;
             }
+            if (free_only) return false;
             while (next_spare < kSpares && s_sp[next_spare] == 0ull) ++next_spare;
             if (next_spare < kSpares && (a.promote_min <= 1 || sc >= (unsigned int) a.promote_min)) {
                 const unsigned long long ptr = s_sp[next_spare];
@@ -5263,8 +5257,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
         };
 
         if (!lane_plan) {
-            // GPU-only path: promote eligible misses (draft-pollution guard: first_t <= promo_max_t or freq >= promo_min_freq),
-            // and place all remaining distinct misses into deduplicated scratch slots (up to 32!).
+            // GPU-only path:
+            // (1) Promote eligible misses (draft-pollution guard: first_t <= promo_max_t or freq >= promo_min_freq)
             for (int iter = 0; iter < nu; ++iter) {
                 int best_u = -1;
                 unsigned int best_sc = 0u;
@@ -5282,10 +5276,27 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                     }
                 }
                 if (best_u < 0) break;
-                if (!try_promote(best_u)) break;
+                if (!try_promote(best_u, false)) break;
                 ++st_pcie;
             }
-            // All remaining distinct misses go to unique scratch slots (ZERO duplicate PCIe transfers!)
+            // (2) Fill any remaining kFree empty slots (exp_id < 0, e.g. right after prefill lend_tail) with ZERO eviction!
+            for (int iter = 0; iter < nu; ++iter) {
+                int best_u = -1;
+                unsigned int best_sc = 0u;
+                for (int u = 0; u < nu; ++u) {
+                    if (s_u_ptr[u] != 0ull) continue;
+                    const unsigned int sc = s_u_rc[u] + 1u;
+                    if (best_u < 0 || s_u_freq[u] > s_u_freq[best_u] ||
+                        (s_u_freq[u] == s_u_freq[best_u] && sc > best_sc)) {
+                        best_sc = sc;
+                        best_u = u;
+                    }
+                }
+                if (best_u < 0) break;
+                if (!try_promote(best_u, true)) break;
+                ++st_pcie;
+            }
+            // (3) All remaining distinct misses go to unique scratch slots (up to 32, ZERO duplicate PCIe transfers!)
             for (int u = 0; u < nu; ++u) {
                 if (s_u_ptr[u] != 0ull) continue;
                 if (a.scr_used != nullptr) {
@@ -5300,19 +5311,12 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                         ++st_scr_used;
                         ++st_pcie;
                     } else {
+                        // Scratch overflow: flag sticky clash for clean token-by-token redo, and DO NOT overwrite an
+                        // already-claimed scratch slot (prevents torn-block NaN in concurrent moe_fetch_win!).
                         a.scr_used[1] |= 0x80000000u;
                         ++st_ovf;
-                        const unsigned int own = (u_bits >> 16) & 0xFFFFu;
-                        int f = u % (scr_lim > 0 ? scr_lim : 1);
-                        if (own != 0u) {
-                            const int n = u % __popc(own);
-                            f = 0;
-                            for (int c = 0; f < 16; ++f)
-                                if (((own >> f) & 1u) && c++ == n) break;
-                        }
-                        s_u_ptr[u] = a.md.scratch[f];
+                        s_u_ptr[u] = 0ull;
                         s_u_promo[u] = 0;
-                        ++st_pcie;
                     }
                 } else {
                     s_u_ptr[u] = a.md.scratch[u & 7];
@@ -5353,7 +5357,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                 if (best_u < 0) break;
                 const bool elig_p = ((int) s_u_first_t[best_u] <= a.promo_max_t) ||
                                     (a.promo_min_freq > 0 && (int) s_u_freq[best_u] >= a.promo_min_freq);
-                if (elig_p && try_promote(best_u)) {
+                if (elig_p && try_promote(best_u, false)) {
                     ++st_pcie;
                 } else if (a.scr_used != nullptr) {
                     const unsigned int u_bits = s_u;
@@ -5443,7 +5447,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                                     s_pp[i] = ptr;
                                 }
                             }
-                        } else {
+                        } else if (lane_plan) {
                             cpu |= 1u << i;
                             s_cs[i] = s_u_rtab[u];
                         }
@@ -5615,7 +5619,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_kernel(const MAYA
     const bool lane_plan = a.cpu_plan != 0ull && a.skip_from > 0;
     const size_t lk = (size_t) a.layer * E;
     const int win_n = a.t0 + a.T;
-    const unsigned int own_init = (s_u >> 16) & 0xFFFFu;
+    const unsigned int own_init = a.reset_scr ? 0u : ((s_u >> 16) & 0xFFFFu);
     const int scr_lim = own_init != 0u ? (a.md.n_scratch < 16 ? a.md.n_scratch : 16)
                                        : (a.md.n_scratch < 32 ? a.md.n_scratch : 32);
 
