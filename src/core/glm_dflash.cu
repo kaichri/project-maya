@@ -722,6 +722,14 @@ struct GlmDflash::Impl {
 
 GlmDflash::GlmDflash() : d_(new Impl) {}
 
+static bool dflash_gpu_stage() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_GPU_STAGE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 GlmDflash::~GlmDflash() {
     if (!d_) return;
     int cur = 0;
@@ -732,7 +740,10 @@ GlmDflash::~GlmDflash() {
     if (d_->Kr) cudaFree(d_->Kr);
     if (d_->Vr) cudaFree(d_->Vr);
     if (d_->kv_pos) cudaFree(d_->kv_pos);
-    if (d_->stage) cudaFreeHost(d_->stage);
+    if (d_->stage) {
+        if (dflash_gpu_stage()) cudaFree(d_->stage);
+        else cudaFreeHost(d_->stage);
+    }
     if (d_->tok_h) cudaFreeHost(d_->tok_h);
     if (d_->conf_h) cudaFreeHost(d_->conf_h);
     if (d_->emb_h) cudaFreeHost(d_->emb_h);
@@ -1035,7 +1046,10 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
         err = "glm dflash: the buffers overflowed their estimate";
         return false;
     }
-    if (!ck(cudaHostAlloc((void**) &m.stage, (size_t) m.ring * KE * f4, cudaHostAllocPortable), "the staging", err) ||
+    const cudaError_t st_e = dflash_gpu_stage()
+        ? cudaMalloc((void**) &m.stage, (size_t) m.ring * KE * f4)
+        : cudaHostAlloc((void**) &m.stage, (size_t) m.ring * KE * f4, cudaHostAllocPortable);
+    if (!ck(st_e, "the staging", err) ||
         !ck(cudaHostAlloc((void**) &m.tok_h, (size_t) B * sizeof(int), cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.conf_h, (size_t) B * f4, cudaHostAllocPortable), "pinned", err) ||
         !ck(cudaHostAlloc((void**) &m.emb_h, (size_t) B * m.E * f4, cudaHostAllocPortable), "pinned", err))
@@ -1189,7 +1203,7 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
             const size_t sl = (size_t) ((p0 + i) % m.ring);
             const int len = (int) std::min<int64_t>(n - i, (int64_t) m.ring - (int64_t) sl);
             if (!ck(cudaMemcpyAsync(m.feat + (size_t) i * KE, m.stage + sl * KE, (size_t) len * KE * sizeof(float),
-                                    cudaMemcpyHostToDevice, s),
+                                    dflash_gpu_stage() ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s),
                     "staging upload", err))
                 return false;
             i += len;
@@ -1705,7 +1719,7 @@ void Glm5Model::dflash_capture(int il, const float* R, int n, int64_t p0, float*
             const int len = (int) std::min<int64_t>(m - i, (int64_t) ring - p % ring);
             cudaMemcpy2DAsync(cap_d_->stage_row(p, k), (size_t) cap_d_->stage_pitch(), scratch + (size_t) i * E,
                               (size_t) E * sizeof(float), (size_t) E * sizeof(float), (size_t) len,
-                              cudaMemcpyDeviceToHost, s);
+                              dflash_gpu_stage() ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, s);
             for (int j = 0; j < len; ++j) cap_d_->staged(p + j, k);
             i += len;
         }
@@ -1809,8 +1823,28 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
     // it within 1% of the best cut or product rule)
     const bool batched_split = split_next_ != nullptr && !pipe;
     constexpr int kSplitDrafts = 4;
-    if (n_max_req < 0 && batched_split) n_max = std::min(n_max, kSplitDrafts);
-    if (p_min < 0.0f) p_min = pipe ? 0.5f : batched_split ? 0.0f : 0.95f;
+    if (n_max_req < 0) {
+        if (const char* mv = getenv("MAYA_GLM_DFLASH_MAX"); mv != nullptr && mv[0])
+            n_max = std::max(1, std::min({std::atoi(mv), D.block() - 1, kWinMax - 1}));
+        else if (batched_split)
+            n_max = std::min(n_max, kSplitDrafts);
+    }
+    if (p_min < 0.0f) {
+        if (const char* pv = getenv("MAYA_GLM_DFLASH_PMIN"); pv != nullptr && pv[0])
+            p_min = (float) std::atof(pv);
+        else
+            p_min = pipe ? 0.5f : batched_split ? 0.0f : 0.95f;
+    }
+    // MAYA_GLM_DFLASH_ADAPT=1: lossless online draft-horizon adaptation based on per-round acceptance EMA.
+    // Adjusts effective draft length / confidence cut within [1..n_max] so high-predictability spans (JSON/code)
+    // draft deep while low-predictability spans (prose/reasoning) avoid speculative verify-window bloat.
+    static const bool adapt_on = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_ADAPT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    float adapt_acc_ema = 0.70f;
+    float adapt_eff_pmin = p_min;
+    int adapt_eff_nmax = n_max;
     // at least n_min drafts whatever their confidence, and later drafts only while the product of the confidences
     // stays at p_cum (MAYA_GLM_DFLASH_MIN / _CUM; the request's spec_n_min / spec_cum)
     if (n_min < 0)
@@ -1858,7 +1892,9 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
             return std::make_pair(st1.cpu_experts - st0.cpu_experts, st1.misses - st0.misses);
         };
         cudaSetDevice(tail->dev_);
-        const int room = (int) std::min<int64_t>(n_max, max_ctx_ - N - 1);
+        const int cur_nmax = adapt_on && !pipe ? adapt_eff_nmax : n_max;
+        const float cur_pmin = adapt_on && !pipe ? adapt_eff_pmin : p_min;
+        const int room = (int) std::min<int64_t>(cur_nmax, max_ctx_ - N - 1);
         d.clear();
         // the pipelined window's anchor pass (enqueued through every part; after the first round it was already
         // begun at the end of the last one, right behind its commit), then the drafter takes the last round's kept
@@ -1882,7 +1918,7 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
                 inj_lo = inj_hi = 0;
             }
             if (tl != nullptr) tl_inj = ms_since(t_anchor);
-            if (room > 0 && !D.draft_start(y, N, explore ? D.block() - 1 : room, explore ? 0.0f : p_min, head,
+            if (room > 0 && !D.draft_start(y, N, explore ? D.block() - 1 : room, explore ? 0.0f : cur_pmin, head,
                                            pack_emb_src_, pack_emb_type_, ts, err))
                 return false;
             if (tl != nullptr) tl_ds = ms_since(t_anchor);
@@ -2001,6 +2037,23 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
         ++rounds;
         drafted += T - 1;
         accepted += acc;
+        if (adapt_on && !pipe && T > 1) {
+            const float rate = (float) acc / (float) (T - 1);
+            adapt_acc_ema = 0.80f * adapt_acc_ema + 0.20f * rate;
+            if (adapt_acc_ema >= 0.82f) {
+                adapt_eff_nmax = n_max;
+                adapt_eff_pmin = std::max(0.0f, p_min - 0.15f);
+            } else if (adapt_acc_ema >= 0.65f) {
+                adapt_eff_nmax = std::min(n_max, std::max(4, n_max - 1));
+                adapt_eff_pmin = p_min;
+            } else if (adapt_acc_ema >= 0.45f) {
+                adapt_eff_nmax = std::min(n_max, 4);
+                adapt_eff_pmin = std::min(0.95f, p_min + 0.10f);
+            } else {
+                adapt_eff_nmax = std::min(n_max, 3);
+                adapt_eff_pmin = std::min(0.95f, p_min + 0.20f);
+            }
+        }
         bool more = true;
         int kept = 0;   // drafts emitted
         for (; kept < acc; ++kept) {

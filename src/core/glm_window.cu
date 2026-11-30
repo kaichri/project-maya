@@ -786,8 +786,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
                           g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
             ++F->expected;
-            // (every expert in VRAM: the wait and the fetch are no-ops - fast_moe's all_resident, 2 launches a token)
-            if (!F->all_resident) {
+            // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
+            const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
+            if (!F->all_resident && !(F->ram_resident && win_all_cpu_now)) {
                 gf::moe_wait(mt, E, s);
                 gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
             }
@@ -1078,9 +1079,27 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             for (int i = 0; i < 6; ++i) cols(j[i], n, (int64_t) W.xq_s, E, ys[i]);
             if (!gf::mv(j, 6, s)) { err = "glm window: kda projections"; return false; }
             mark("kda_proj_mv");
-            for (int t = t0; t < t0 + n; ++t)
-                kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
-                          state_ + kda_S_[(size_t) il], (uint8_t*) W.gated_q + (size_t) t * W.gq_s, s);
+            static const bool kda_fused = [] {
+                const char* v = getenv("MAYA_GLM_WIN_KDA_FUSED");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            if (kda_fused && n > 1 && n <= 8 && g.kda_head_dim == 128 && g.d_conv <= 5) {
+                const KdaIn in0 = kda_in(g, base, W.tmax, t0);
+                gf::KdaPrepArgs kp;
+                for (int i = 0; i < 3; ++i) { kp.proj[i] = in0.proj[i]; kp.conv_w[i] = Ly.conv[i]; }
+                kp.conv_state = state_ + kda_conv_[(size_t) il];
+                kp.fa = in0.fa; kp.ga = in0.ga;
+                kp.f_b = Ly.f_b; kp.g_b = Ly.g_b;
+                kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
+                kp.lower_bound = g.kda_lb;
+                kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
+                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps,
+                            (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
+            } else {
+                for (int t = t0; t < t0 + n; ++t)
+                    kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
+                              state_ + kda_S_[(size_t) il], (uint8_t*) W.gated_q + (size_t) t * W.gq_s, s);
+            }
             mark("kda_tokens");
             gf::MvJob o = {Ly.out.q, (const uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, nullptr, W.mixer + (size_t) t0 * E,
                            nullptr, 1.0f, Ly.out.type, DI, E};
@@ -1127,7 +1146,11 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
     // layer; the routes reach the host in order A(l), B(l), A(l + 1), ..), and each token's arithmetic is the same.
     // MAYA_GLM_WIN_STAGGER=0: all the tokens a layer at a time; auto: window()'s measured choice (win_stagger_mode)
     static const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");   // (fast_moe_window's)
-    const bool stagger = W.stagger_now && batch_env && T >= 2 && !W.per_token && W.mplan_ptr != nullptr;
+    static const int stag_min_t = [] {
+        const char* v = getenv("MAYA_GLM_WIN_STAGGER_MIN_T");
+        return v != nullptr ? std::max(2, std::atoi(v)) : 2;
+    }();
+    const bool stagger = W.stagger_now && batch_env && T >= stag_min_t && !W.per_token && W.mplan_ptr != nullptr;
     if (stagger) {
         const int ka = (T + 1) / 2, kb = T - ka;
         if (!pre(l0_, 0, ka, 1, 0) || !pre(l0_, ka, kb, 1, 1)) return false;
@@ -1201,9 +1224,9 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
             // and group B slots 4-7 (a staggered window's layer halves: fast_moe_window)
             cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
             if (Wm.scr_h != nullptr) {
-                // (bits 8-15: the group's own slots, where a clash's fallback stays - moe_route)
-                Wm.scr_h[8] = 0xF0u | (0x0Fu << 8);
-                Wm.scr_h[9] = 0x0Fu | (0xF0u << 8);
+                // (bits 16-31: the group's own slots, where a clash's fallback stays - moe_route)
+                Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
+                Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
                 cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice,
                                 m->fast_->cs);
             }

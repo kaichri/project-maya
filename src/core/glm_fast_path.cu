@@ -1106,7 +1106,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 8 * 16 + (size_t) (g.arch == GlmArch::GlmDsa ? gf::kMaxEmbd : 4096) * 4 + 4 * 256 + (size_t) g.n_expert * 4 + 256 + 4 * 256;
         need += (size_t) gf::kAhead * g.n_expert * sizeof(float) + 256 + (size_t) E * sizeof(float) + 256;
         need += (size_t) g.n_sel_max() * sizeof(int) + 256;   // slot_cells
-        need += (size_t) 8 * E * sizeof(float) + 256;          // md.down_part (2-phase fork-join overlap)
+        need += (size_t) 8 * E * sizeof(float) + 512;          // md.down_part (2-phase fork-join overlap) + scratch[32]
     }
     if (cudaMalloc(&F->arena, need) != cudaSuccess) {
         err = "glm fast: the activation arena did not allocate";
@@ -1166,7 +1166,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         at, (size_t) (2 * F->n_keys + NL * gf::kSpares) * sizeof(unsigned long long));
     F->md.tab = F->tab;
     F->md.n_keys = F->n_keys;
-    F->md.scratch = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
+    F->md.scratch = (unsigned long long*) fa_take_b(at, 32 * sizeof(unsigned long long));
     F->md.fetch_src = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
     F->md.down_part = fa_take(at, (size_t) 8 * E);
     for (int b2 = 0; b2 < 2; ++b2) {
@@ -1332,18 +1332,24 @@ bool Glm5Model::fast_setup(std::string& err) {
         const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
         const bool mirror_on = getenv("MAYA_GLM_RAM_MIRROR") != nullptr && std::atoi(getenv("MAYA_GLM_RAM_MIRROR")) != 0;
         const bool ss_on = getenv("MAYA_GLM_SOFT_SPARE") != nullptr && std::atoi(getenv("MAYA_GLM_SOFT_SPARE")) != 0;
-        const size_t n_scratch = (mirror_on && ss_on && F->soft_uncond && gf::kSoftVictims >= g.n_exp_used &&
-                                  !mtp_dec_ && !dflash_on_ && n_parts_ == 1 && seq_count() == 1) ? 1u : 8u;
+        size_t n_scratch = (mirror_on && ss_on && F->soft_uncond && gf::kSoftVictims >= g.n_exp_used &&
+                            !mtp_dec_ && !dflash_on_ && n_parts_ == 1 && seq_count() == 1) ? 1u : 8u;
+        if (dflash_on_) {
+            const char* ws_env = getenv("MAYA_GLM_WIN_SCRATCH");
+            const int ws_req = ws_env != nullptr ? std::atoi(ws_env) : 24;
+            n_scratch = (size_t) std::max(8, std::min(32, ws_req));
+        }
         if (cudaMalloc(&F->scratch, n_scratch * sstride) != cudaSuccess) {
             err = "glm fast: the scratch slots did not allocate";
             return false;
         }
         F->scratch_bytes = n_scratch * sstride;
+        F->md.n_scratch = (int) n_scratch;
         glmd::graph_generation_bump("moe scratch slots");   // glm-dsa B15.6
         {
-            unsigned long long sp[8];
-            for (int i = 0; i < 8; ++i)
-                sp[i] = (unsigned long long) (F->scratch + (size_t) (n_scratch == 1u ? 0 : i) * sstride);
+            unsigned long long sp[32];
+            for (int i = 0; i < 32; ++i)
+                sp[i] = (unsigned long long) (F->scratch + (size_t) ((size_t) i < n_scratch ? (size_t) i : 0u) * sstride);
             cudaMemcpy(F->md.scratch, sp, sizeof sp, cudaMemcpyHostToDevice);
         }
         // Self-layer attention-overlapped prefetch staging slots (MAYA_GLM_ATTN_PF_N=1..3)
@@ -8290,10 +8296,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                                 glmknob::raw(glmknob::PrefetchAt) == glmknob::kStart &&
                                 glmknob::raw(glmknob::PrefetchRank) == glmknob::kStart;
     // the decode layers as CUDA graphs (kda_graph_wanted): a graphs=0 request, the spec gate, profiling, dumps,
-    // prefetch, lookahead and the DFlash capture launch directly; so does an engine whose capture once failed
+    // prefetch, lookahead and the DFlash capture layers launch directly; so does an engine whose capture once failed
     bool graphs = kda_graph_wanted() && !tp_on() && !F->kda_graph_broken && (F->win.pipe_t < 8) && !F->spec_gate &&
                   !F->prof_on && !dumps && (F->max_pf == 0 || graph_prefetch) && F->n_ahead == 0 &&
-                  getenv("GLM_DUMP_H") == nullptr && cap_d_ == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
+                  getenv("GLM_DUMP_H") == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
     // the route kernel's per-request arguments, in the graphs' key (fast_moe_route reads the same values)
     const int key_pm = glmknob::get(glmknob::PromoteMin, -1);
     const float key_mw = F->miss_w_req;
@@ -8642,7 +8648,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (dumps) fast_dump(s, "ffn_out-" + std::to_string(il), F->ffn, g.n_embd);
             return true;
         };
-        if (graphs && !Ly.recr && dsa_ffn_graphs && !in_seg_capture) {
+        const bool layer_cap = cap_d_ != nullptr && il < (int) cap_k_.size() && cap_k_[(size_t) il] >= 0;
+        if (graphs && !layer_cap && !Ly.recr && dsa_ffn_graphs && !in_seg_capture) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
@@ -8684,14 +8691,17 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             gf::skip_gate(F->win.from, F->win.pipe_t, F->win.skip_d, s);
         // the speculative pass of the two-half decode (MAYA_GLM_SPEC_CANCEL): was its draft found wrong meanwhile
         if (F->spec_gate) gf::skip_gate(F->spec_live_h, 0, F->spec_skip_d, s);
+        const auto is_cap_layer = [&](int j) {
+            return cap_d_ != nullptr && j < (int) cap_k_.size() && cap_k_[(size_t) j] >= 0;
+        };
         // MAYA_GLM_SEG_GRAPH=1 (+ MAYA_GLM_DSA_GRAPH=1): capture contiguous Dense triplet + ENTIRE 42-layer MoE trunk (KDA+DSA) in 2 graphs!
         const bool can_dsa_seg = F->dsa_graph && F->dsa_graph_warmed && F->dsa_meta_d != nullptr && g.arch != GlmArch::GlmDsa && il >= g.dense_lead;
-        if (F->seg_graph && graphs && (Ly.recr || can_dsa_seg) && !dumps && F->win.pipe_t < 0 && !F->spec_gate && !defer) {
+        if (F->seg_graph && graphs && !is_cap_layer(il) && (Ly.recr || can_dsa_seg) && !dumps && F->win.pipe_t < 0 && !F->spec_gate && !defer) {
             int il1 = il + 1;
             const bool is_dense_seg = (il < g.dense_lead);
             int dsa_bucket = -1;
             if (can_dsa_seg) {
-                il1 = l1_;
+                while (il1 < l1_ && !is_cap_layer(il1)) ++il1;
                 const int pool_done = (int) ((p + 1) / g.idx_kpool);
                 const bool all = pool_done <= g.top_pools_max() && gf::dsa_select_all_on();
                 const int top_pools = std::min(g.top_pools_max(), pool_done);
@@ -8703,7 +8713,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 cudaMemcpyAsync(F->dsa_meta_d, F->dsa_meta_h, 4 * sizeof(int), cudaMemcpyHostToDevice, s);
                 dsa_bucket = all ? 0 : (((pool_done + 127) / 128) * 128);
             } else {
-                while (il1 < l1_ && F->L[(size_t) il1].recr && ((il1 < g.dense_lead) == is_dense_seg)) ++il1;
+                while (il1 < l1_ && !is_cap_layer(il1) && F->L[(size_t) il1].recr && ((il1 < g.dense_lead) == is_dense_seg)) ++il1;
             }
             if (il1 - il > 1) {
                 bool replayed = false;
@@ -8746,7 +8756,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 continue;
             }
         }
-        if (graphs && Ly.recr) {
+        if (graphs && !is_cap_layer(il) && Ly.recr) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
