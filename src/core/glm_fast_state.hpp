@@ -943,6 +943,7 @@ struct Glm5Model::FastState {
         int *grp_start2 = nullptr, *grp_ent2 = nullptr, *n_groups2 = nullptr;
         cudaStream_t fetch_s = nullptr;
         cudaEvent_t ev_routed = nullptr, ev_fetched = nullptr;
+        gf::MoeWinStats* stats_d = nullptr;         // MAYA_GLM_WIN_STATS=1 device telemetry counters
         float* hc_part = nullptr;           // [tmax][hc_part_n]: each token's own hc partials (win_hc_rows: the
         size_t hc_part_n = 0;               // window's tokens' hyper-connections in one launch, gf::hc_rows)
         uint8_t* hc_ctr = nullptr;          // [tmax] barrier counters 64 bytes apart, zeroed once
@@ -1109,6 +1110,11 @@ struct Glm5Model::FastState {
     float ghost_bs = 0.3f;                   // ghost slow-EMA boost
     std::vector<uint64_t> evict_tok;         // [n_layers * n_expert] token index when expert was last evicted
     uint64_t tok_step = 0;                   // monotonic token counter for ghost window
+    bool win_accept_only = true;             // MAYA_GLM_WIN_ACCEPT_ONLY: update Dual-EMA/Markov/Co-Occ only for kept window tokens
+    std::vector<int> win_route_ids;          // [NL * 16 * 8] buffered verify-window route ids
+    std::vector<unsigned int> win_route_fetch; // [NL * 16] buffered verify-window fetch masks
+    int win_route_T = 0;                     // number of tokens buffered from last verify window
+    int win_route_keep = 0;                  // number of accepted tokens committed by window_commit()
     bool split_fetch = false;                // MAYA_GLM_SPLIT_FETCH=1: fetch gate+up first, overlap moe_gate_up(p2) with down fetch
     bool soft_uncond = false;                // MAYA_GLM_SOFT_UNCOND=1: unconditional soft-victim admission
     int apf_plan_blocks = 36;                // MAYA_GLM_APF_PLAN_BLOCKS: blocks for barrier-free moe_attn_pf_hc_plan (36/72/144)

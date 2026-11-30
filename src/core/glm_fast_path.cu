@@ -2200,6 +2200,10 @@ bool Glm5Model::fast_setup(std::string& err) {
                 F->ema_fast.assign((size_t) F->n_keys, 0.0f);
                 F->ema_slow.assign((size_t) F->n_keys, 0.0f);
                 F->ema_routed.assign((size_t) NL, 0);
+                if (const char* v = getenv("MAYA_GLM_WIN_ACCEPT_ONLY"))
+                    F->win_accept_only = std::atoi(v) != 0;
+                F->win_route_ids.assign((size_t) NL * 16u * 8u, -1);
+                F->win_route_fetch.assign((size_t) NL * 16u, 0u);
                 if (F->markov_w > 0.0f) F->markov_mat.assign((size_t) NL * (size_t) g.n_expert * (size_t) g.n_expert, 0.0f);
                 if (F->cooc_w > 0.0f) F->cooc_mat.assign((size_t) NL * (size_t) g.n_expert * (size_t) g.n_expert, 0.0f);
                 if (F->markov_w > 0.0f || F->cooc_w > 0.0f) {
@@ -6210,14 +6214,32 @@ void Glm5Model::fast_service() {
             }
             uint64_t nh = 0;
             glmheat::HeatTable* heat = glmheat::route(this, F->cnt.size(), il);   // glm-dsa B15.8 (null: off)
-            if (F->dual_ema) F->ema_routed[(size_t) il] = 1;
+            const bool defer_win_ema = F->dual_ema && F->win_accept_only && rq->win_n > 0 &&
+                                       rq->win >= 0 && rq->win < 16 && !F->win_route_ids.empty();
+            if (defer_win_ema) {
+                const size_t woff = ((size_t) il * 16u + (size_t) rq->win) * 8u;
+                for (int i = 0; i < K && i < 8; ++i) F->win_route_ids[woff + (size_t) i] = ids[i];
+                F->win_route_fetch[(size_t) il * 16u + (size_t) rq->win] = fetch;
+                F->win_route_T = rq->win_n;
+            } else if (F->dual_ema) {
+                F->ema_routed[(size_t) il] = 1;
+            }
             for (int i = 0; i < K; ++i) {
                 const int key = il * g.n_expert + ids[i];
                 if (F->cnt[(size_t) key] < (1u << 24)) ++F->cnt[(size_t) key];
-                if (F->dual_ema) {
+                if (F->dual_ema && !defer_win_ema) {
+                    if (!F->curr_route_ids.empty() && i < 8) F->curr_route_ids[(size_t) il * 8u + (size_t) i] = ids[i];
                     const float rw = F->ema_rank_w ? (1.35f - 0.10f * (float) i) : 1.0f;
                     F->ema_fast[(size_t) key] += rw;
                     F->ema_slow[(size_t) key] += rw;
+                    if (F->ghost_win > 0 && ((fetch >> i) & 1u) != 0u && !F->evict_tok.empty()) {
+                        const uint64_t et = F->evict_tok[(size_t) key];
+                        if (et > 0 && F->tok_step > et && (F->tok_step - et) <= (uint64_t) F->ghost_win) {
+                            const float sc_g = 1.0f - 0.5f * (float) (F->tok_step - et) / (float) F->ghost_win;
+                            F->ema_fast[(size_t) key] += F->ghost_bf * sc_g;
+                            F->ema_slow[(size_t) key] += F->ghost_bs * sc_g;
+                        }
+                    }
                 }
                 if (heat) heat->hit((size_t) key);   // glm-dsa B15.8
                 if (++F->usage[(size_t) key] >= (1u << 30))
@@ -6257,6 +6279,7 @@ void Glm5Model::fast_service() {
                             P.key[(size_t) s] >= 0 && P.key[(size_t) s] != ids[i]) {
                             const int old_key = il * g.n_expert + P.key[(size_t) s];
                             if (F->slot_of[(size_t) old_key] == s) F->slot_of[(size_t) old_key] = -1;
+                            if (F->ghost_win > 0 && !F->evict_tok.empty()) F->evict_tok[(size_t) old_key] = F->tok_step;
                             ++P.evictions;
                         }
                         P.st[(size_t) s] = FastState::kResident;
@@ -7483,6 +7506,75 @@ bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
             const bool do_cooc = F->cooc_w > 0.0f && !F->cooc_mat.empty();
             const float mw = F->markov_w, cw = F->cooc_w, md = F->markov_decay;
             const int K = std::min(8, g.n_exp_used);
+            // Replay buffered verify-window routes ONLY for accepted tokens [0 .. nk-1] (zero draft pollution!).
+            if (F->win_accept_only && F->win_route_T > 0 && !F->win_route_ids.empty()) {
+                const int nk = std::max(1, std::min(F->win_route_T, F->win_route_keep > 0 ? F->win_route_keep : F->win_route_T));
+                for (int wt = 0; wt < nk; ++wt) {
+                    ++F->tok_step;
+                    const bool is_last = (wt + 1 == nk);
+                    for (int il = l0_; il < lt_; ++il) {
+                        if (!F->L[(size_t) il].moe) continue;
+                        const size_t base = (size_t) il * (size_t) NE;
+                        const int* wids = F->win_route_ids.data() + ((size_t) il * 16u + (size_t) wt) * 8u;
+                        if (wids[0] < 0) continue;
+                        const unsigned int wfet = F->win_route_fetch[(size_t) il * 16u + (size_t) wt];
+                        for (int i = 0; i < K; ++i) {
+                            const int e = wids[i];
+                            if (e < 0 || e >= NE) continue;
+                            const size_t key = base + (size_t) e;
+                            const float rw = F->ema_rank_w ? (1.35f - 0.10f * (float) i) : 1.0f;
+                            F->ema_fast[key] += rw;
+                            F->ema_slow[key] += rw;
+                            if (F->ghost_win > 0 && ((wfet >> i) & 1u) != 0u && !F->evict_tok.empty()) {
+                                const uint64_t et = F->evict_tok[key];
+                                if (et > 0 && F->tok_step > et && (F->tok_step - et) <= (uint64_t) F->ghost_win) {
+                                    const float sc_g = 1.0f - 0.5f * (float) (F->tok_step - et) / (float) F->ghost_win;
+                                    F->ema_fast[key] += F->ghost_bf * sc_g;
+                                    F->ema_slow[key] += F->ghost_bs * sc_g;
+                                }
+                            }
+                        }
+                        if (is_last) {
+                            if (!F->curr_route_ids.empty())
+                                for (int i = 0; i < K; ++i) F->curr_route_ids[(size_t) il * 8u + (size_t) i] = wids[i];
+                            F->ema_routed[(size_t) il] = 1;
+                        } else {
+                            if ((do_markov || do_cooc) && NE <= 512 && !F->prev_route_ids.empty()) {
+                                int* prv = F->prev_route_ids.data() + (size_t) il * 8u;
+                                if (do_markov && prv[0] >= 0) {
+                                    float* mat = F->markov_mat.data() + (size_t) il * (size_t) NE * (size_t) NE;
+                                    for (int i = 0; i < K; ++i) {
+                                        const int pe = prv[i];
+                                        if (pe < 0 || pe >= NE) continue;
+                                        float* row = mat + (size_t) pe * (size_t) NE;
+                                        for (int e = 0; e < NE; ++e) row[e] *= md;
+                                        for (int j = 0; j < K; ++j)
+                                            if (wids[j] >= 0 && wids[j] < NE) row[wids[j]] += 1.0f;
+                                    }
+                                }
+                                if (do_cooc) {
+                                    float* mat = F->cooc_mat.data() + (size_t) il * (size_t) NE * (size_t) NE;
+                                    for (int i = 0; i < K; ++i) {
+                                        const int ce = wids[i];
+                                        if (ce < 0 || ce >= NE) continue;
+                                        float* row = mat + (size_t) ce * (size_t) NE;
+                                        for (int e = 0; e < NE; ++e) row[e] *= md;
+                                        for (int j = 0; j < K; ++j)
+                                            if (wids[j] >= 0 && wids[j] < NE && wids[j] != ce) row[wids[j]] += 1.0f;
+                                    }
+                                }
+                                for (int i = 0; i < K; ++i) prv[i] = wids[i];
+                            }
+                            for (int e = 0; e < NE; ++e) {
+                                F->ema_fast[base + (size_t) e] *= gf;
+                                F->ema_slow[base + (size_t) e] *= gs;
+                            }
+                        }
+                    }
+                }
+                F->win_route_T = 0;
+                F->win_route_keep = 0;
+            }
             float pred_buf[512];
             for (int il = l0_; il < lt_; ++il) {
                 if (!F->L[(size_t) il].moe) continue;
