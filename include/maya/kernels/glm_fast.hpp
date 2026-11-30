@@ -505,7 +505,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                const float* const* ahead_bias = nullptr, int n_ahead = 0, int skip_from = 8,
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
-               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp);
+               float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp,
+               int* scr_eid = nullptr);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and
@@ -530,6 +531,9 @@ struct MoeWin {
     int T = 0, k = 0, n_embd = 0, n_ff = 0;
     float limit = 0.0f;
     size_t down_off = 0;
+    bool pre_grouped = false;
+    bool do_experts = true;
+    bool do_combine = true;
 };
 constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
 /// par_group: the grouping with a thread an entry (moe_win_group's par), the same arrays
@@ -538,6 +542,21 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
 /// other formats (EXL3: exl3::win_experts)
 /// par: a thread an entry instead of one thread for all (the same groups, order and members, value for value)
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par = false);
+/// Partition window MoE entries into already-resident VRAM groups vs currently-fetching (fetch_src != 0) groups.
+struct MoeWinSplit {
+    const unsigned long long* plan_ptr = nullptr;   // [T][8]
+    const unsigned long long* fetch_src = nullptr;  // [T][8]
+    unsigned long long* grp_ptr_res = nullptr;      // [T * 8]
+    int* grp_start_res = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_res = nullptr;                     // [T * 8]
+    int* n_groups_res = nullptr;                    // [1]
+    unsigned long long* grp_ptr_fet = nullptr;      // [T * 8]
+    int* grp_start_fet = nullptr;                   // [T * 8 + 1]
+    int* grp_ent_fet = nullptr;                     // [T * 8]
+    int* n_groups_fet = nullptr;                    // [1]
+    int T = 0, k = 0;
+};
+void moe_win_group_split(const MoeWinSplit& w, cudaStream_t s);
 /// The CPU LANE's split: of f RAM-tier experts in a route, cpu_take(plan, f) go to the host (4 bits per f, f = 0..8).
 inline int cpu_take(unsigned long long plan, int f) { return (int) ((plan >> (4 * f)) & 15ull); }
 /// Waits (on the device) for the host's CPU-lane answer of the last route when it had CPU experts, then adds it to
@@ -606,6 +625,9 @@ void moe_pf_wait(const unsigned int* need, const unsigned int* flag, cudaStream_
 void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+/// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
+void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                   size_t blob_bytes, cudaStream_t s, int max_blocks = 0);
 void moe_fetch_range(const MoeDev& d, int k, size_t off_bytes, size_t end_bytes, cudaStream_t s);
 void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
