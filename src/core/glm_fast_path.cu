@@ -2182,6 +2182,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 return false;
             }
             cls_required = cls_experts;
+            F->md.ram_mirror = true;
             const char* ss_env = getenv("MAYA_GLM_SOFT_SPARE");
             F->soft_spare = ss_env != nullptr && std::atoi(ss_env) != 0;
             const char* ema_env = getenv("MAYA_GLM_DUAL_EMA");

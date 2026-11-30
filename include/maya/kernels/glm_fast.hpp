@@ -367,6 +367,7 @@ struct MoeDev {
     int down_phase = 0;    // 0: all experts + combine; 1: resident -> down_part; 2: fetched + ordered combine
     float* down_part = nullptr;        // [8 * n_embd] bit-exact per-expert down scratch for 2-phase overlap
     bool direct_ram_weights = false;   // Scratch misses read mapped weights in the dot kernels.
+    bool ram_mirror = false;           // All experts stay pinned in RAM forever (enables zero-rollback direct-RAM overflow).
     SoftVictim* soft_vic = nullptr;    // [n_layers * kSoftVictims] live soft-victim slots (nullptr: hard spares)
     DevRouteRec* dev_routes = nullptr; // [n_layers] device route records when zero-fence mode is active
     AttnPfState* apf = nullptr;        // self-layer attention-overlapped prefetch state (nullptr: off)

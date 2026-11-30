@@ -4648,6 +4648,12 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                             *a.scr_used = u | (1u << j);
                             if (a.scr_eid != nullptr) a.scr_eid[j] = src != 0ull ? s_ids[i] : -1;
                             ptr = a.d.scratch[j];
+                        } else if (a.d.ram_mirror && src != 0ull) {
+                            // Zero-rollback direct zero-copy overflow: pinned RAM copy stays valid forever,
+                            // avoiding expensive full-window token-by-token redos!
+                            ptr = src;
+                            src = 0ull;
+                            fetch |= 1u << i;
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
                             // Skip overwriting an already-claimed scratch slot on doomed attempt 0 (prevents torn-block NaN)
@@ -4657,7 +4663,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                     } else {
                         ptr = a.d.scratch[i];
                     }
-                    if (ptr != 0ull) {
+                    if (ptr != 0ull && ((fetch >> i) & 1u) == 0u) {
                         if (src != 0ull) fetch |= 1u << i;
                         else mask |= 1u << i;   // only on disk: the host provides the source
                     }
@@ -5009,6 +5015,7 @@ struct RouteWinArgs {
     int pcie_promo_cap;
     int promo_max_t;
     int promo_min_freq;
+    int direct_freq1;
     MoeWinStats* win_stats;
 };
 
@@ -5296,31 +5303,50 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                 if (!try_promote(best_u, true)) break;
                 ++st_pcie;
             }
-            // (3) All remaining distinct misses go to unique scratch slots (up to 32, ZERO duplicate PCIe transfers!)
-            for (int u = 0; u < nu; ++u) {
-                if (s_u_ptr[u] != 0ull) continue;
-                if (a.scr_used != nullptr) {
+            // (3) Remaining distinct misses: prioritize higher window frequency (shared across >=2 tokens!) for VRAM
+            // scratch slots so shared experts are transferred once into GDDR7; if scratch fills up under ram_mirror,
+            // rare freq==1 overflow misses stream directly via zero-copy s_u_rtab[u] with ZERO window rollbacks!
+            for (int iter = 0; iter < nu; ++iter) {
+                int best_u = -1;
+                for (int u = 0; u < nu; ++u) {
+                    if (s_u_ptr[u] != 0ull) continue;
+                    if (best_u < 0 || s_u_freq[u] > s_u_freq[best_u] ||
+                        (s_u_freq[u] == s_u_freq[best_u] && s_u_rc[u] > s_u_rc[best_u])) {
+                        best_u = u;
+                    }
+                }
+                if (best_u < 0) break;
+                if (a.direct_freq1 && a.md.ram_mirror && s_u_freq[best_u] == 1 && s_u_rtab[best_u] != 0ull) {
+                    s_u_ptr[best_u] = s_u_rtab[best_u];
+                    s_u_promo[best_u] = 2;
+                    ++st_pcie;
+                } else if (a.scr_used != nullptr) {
                     const unsigned int u_bits = s_u;
                     int j = 0;
                     while (j < scr_lim && ((u_bits >> j) & 1u)) ++j;
                     if (j < scr_lim) {
                         s_u = u_bits | (1u << j);
-                        if (a.scr_eid != nullptr) s_scr_eid[j] = s_u_eid[u];
-                        s_u_ptr[u] = a.md.scratch[j];
-                        s_u_promo[u] = 0;
+                        if (a.scr_eid != nullptr) s_scr_eid[j] = s_u_eid[best_u];
+                        s_u_ptr[best_u] = a.md.scratch[j];
+                        s_u_promo[best_u] = 0;
                         ++st_scr_used;
                         ++st_pcie;
+                    } else if (a.md.ram_mirror && s_u_rtab[best_u] != 0ull) {
+                        // Zero-rollback direct zero-copy RAM read (s_u_promo=2 sentinel: no moe_fetch_win copy, direct read!)
+                        s_u_ptr[best_u] = s_u_rtab[best_u];
+                        s_u_promo[best_u] = 2;
+                        ++st_ovf;
+                        ++st_pcie;
                     } else {
-                        // Scratch overflow: flag sticky clash for clean token-by-token redo, and DO NOT overwrite an
-                        // already-claimed scratch slot (prevents torn-block NaN in concurrent moe_fetch_win!).
                         a.scr_used[1] |= 0x80000000u;
                         ++st_ovf;
-                        s_u_ptr[u] = 0ull;
-                        s_u_promo[u] = 0;
+                        s_u_ptr[best_u] = 0ull;
+                        s_u_promo[best_u] = 0;
+                        break;
                     }
                 } else {
-                    s_u_ptr[u] = a.md.scratch[u & 7];
-                    s_u_promo[u] = 0;
+                    s_u_ptr[best_u] = a.md.scratch[best_u & 7];
+                    s_u_promo[best_u] = 0;
                     ++st_pcie;
                 }
             }
@@ -5440,11 +5466,13 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_win_global_kernel(con
                             ptr = s_u_ptr[u];
                             if (!s_u_claimed[u]) {
                                 s_u_claimed[u] = 1;
-                                src = s_u_rtab[u];
                                 fetch |= 1u << i;
-                                if (s_u_promo[u]) {
-                                    promo |= 1u << i;
-                                    s_pp[i] = ptr;
+                                if (s_u_promo[u] != 2) {
+                                    src = s_u_rtab[u];
+                                    if (s_u_promo[u] == 1) {
+                                        promo |= 1u << i;
+                                        s_pp[i] = ptr;
+                                    }
                                 }
                             }
                         } else if (lane_plan) {
@@ -9151,8 +9179,13 @@ void moe_route_win(const MoeRouteWin& in, cudaStream_t s) {
     a.pcie_scratch_min_freq = pcie_scratch_min_freq_env;
     a.pcie_pct = pcie_pct_env;
     a.pcie_promo_cap = pcie_promo_cap_env;
+    static const int direct_freq1_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_DIRECT_FREQ1");
+        return v != nullptr && std::atoi(v) != 0 ? 1 : 0;
+    }();
     a.promo_max_t = in.promo_max_t;
     a.promo_min_freq = in.promo_min_freq;
+    a.direct_freq1 = direct_freq1_env;
     a.win_stats = in.win_stats;
     if (a.global_route)
         moe_route_win_global_kernel<<<1 + in.T * sh_blocks, ROUTE_THREADS, 0, s>>>(a);
