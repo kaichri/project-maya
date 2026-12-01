@@ -129,6 +129,13 @@ struct MoeArgs {
     MixedLayouts mix;     // (n > 0: the experts' layouts by class - lay is not used)
     int k = 8, n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;   // 0: no clamp
+    // 2-pass compute-PCIe overlap (fork_ovl) + Attention-Prefetch (apf):
+    // phase 0 = all experts, 1 = resident only, 2 = fetched only + exact 0..k-1 ordered combine.
+    const unsigned long long* fetch_src = nullptr;
+    const unsigned int* phase2_mask = nullptr;
+    const unsigned int* gu_hit_mask = nullptr;
+    const unsigned long long* d2d_src = nullptr;
+    int phase = 0;
 };
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
@@ -165,6 +172,8 @@ struct WinArgs {
     // part arrives while the device computes the experts); cpu_flag may be null (no CPU part)
     const unsigned* wait_ptr = nullptr;
     unsigned wait_val = 0;
+    bool do_experts = true;
+    bool do_combine = true;
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does

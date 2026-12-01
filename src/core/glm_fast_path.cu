@@ -2175,7 +2175,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         F->ram_mirror = mirror != nullptr && std::atoi(mirror) != 0;
         if (F->ram_mirror) {
             const char* warm = getenv("MAYA_GLM_WARM");
-            if (!balanced_ram || n_parts_ != 1 || g.arch != GlmArch::Glm5Next || exl3_ ||
+            if (!balanced_ram || n_parts_ != 1 || g.arch != GlmArch::Glm5Next ||
                 F->max_pf != 0 || F->n_ahead != 0 || getenv("MAYA_GLM_EXPERT_HELPER") ||
                 (warm && std::atoi(warm) == 0)) {
                 err = "glm fast: RAM mirror requires warm native single-GPU Flash with balanced RAM and no lookahead, prefetch or helper";
@@ -3812,8 +3812,8 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
         const char* v = getenv("MAYA_GLM_WIN_X3_POOLS");
         return v != nullptr && std::atoi(v) == 1 ? 1 : 2;
     }();
-    // a batched rows group (win_rows): every expert on this part's own pool - the other part's pool computes its group
-    const bool own = rq[0]->win_rows != 0;
+    // a batched rows group (win_rows) or 1-socket merged window (MAYA_GLM_WIN_CPU_MERGE): every expert on F->cpu_pool
+    const bool own = rq[0]->win_rows != 0 || F->win_lane[0] == nullptr || F->win_lane[1] == nullptr;
     for (int k = 0; k < nu; ++k) {
         const int h = own || (Ly.exl3 && x3_pools == 1) || load[0] <= load[1] ? 0 : 1;
         half[h][nh[h]++] = order[k];
@@ -4621,6 +4621,18 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                 std::fprintf(stderr, "glm fast: CUDA%d a verify window's tokens on two CPU lanes of %d and %d threads, "
                                      "unpinned\n", dev_, F->cpu_pool->active(), tb);
         }
+    }
+    // H18: on 1-socket hosts with DFlash, allocate cpu_win so win_cpu_merged deduplicates verify-window CPU experts
+    // on F->cpu_pool (MAYA_GLM_WIN_CPU_MERGE=1).
+    static const bool win_cpu_merge_1s_setup = [] {
+        const char* v = getenv("MAYA_GLM_WIN_CPU_MERGE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (win_cpu_merge_1s_setup && dflash_on_ && F->cpu_pool != nullptr && F->helper.device() < 0 &&
+        F->cpu_win.dn.empty()) {
+        cpu_win_alloc(F, g, exl3_);
+        std::fprintf(stderr, "glm fast: CUDA%d verify-window CPU merge enabled on 1-socket pool "
+                             "(MAYA_GLM_WIN_CPU_MERGE=1)\n", dev_);
     }
     // MAYA_GLM_CPU_CAL=<file>: reuse the timed values across starts and builds, keyed by the PC's CPU, model, layer,
     // card and pool (cal_pc)
@@ -6169,11 +6181,16 @@ void Glm5Model::fast_service() {
         const bool mheld = (m_ok && m_open && m_cur) || (w_held > 0 && w_multi);   // (a layer begun held ends held)
         const bool m_last = m_open && rq->win >= rq->win_n - 1;   // (a call a token: the layer ends at this route)
         if (m_last) m_t1 = std::chrono::steady_clock::now();
+        static const bool win_cpu_merge_1s = [] {
+            const char* v = getenv("MAYA_GLM_WIN_CPU_MERGE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         const bool held = lheld || mheld ||
                           (win_merge && rq->win_n > 0 && F->cpu_ans_h != nullptr && !F->cpu_win.dn.empty() &&
                            (!exl3_ || !F->cpu_win.x3.empty()) &&
-                           (rq->win_rows != 0 ? F->cpu_pool != nullptr && F->helper.device() < 0
-                                              : F->win_lane[0] != nullptr && F->win_lane[1] != nullptr));
+                           (rq->win_rows != 0 || win_cpu_merge_1s
+                                ? F->cpu_pool != nullptr && F->helper.device() < 0
+                                : F->win_lane[0] != nullptr && F->win_lane[1] != nullptr));
         if (held && w_held == 0) w_link = lheld, w_multi = mheld;
         if (rq->error != 0) {
             if (held) {   // a window token's invalid route: nothing to compute, but it may be the layer's last
@@ -8056,7 +8073,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         const char* v = getenv("MAYA_GLM_FORK_OVERLAP");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    if (fork_ovl > 0 && F->ram_mirror && !pred && n_ah == 0 && !Ly.exl3 && !F->all_resident && !mtp_dec_) {
+    if (fork_ovl > 0 && F->ram_mirror && !pred && n_ah == 0 && !F->all_resident && !mtp_dec_) {
         if (!gf::mv(&j[0], 1, s)) { err = "glm fast: router"; return false; }
         if (F->prof_on) F->mark("router_mv");
         gf::MoeDev md = F->md;
@@ -8102,40 +8119,90 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         if (F->prof_on) F->mark("shexp_gu_mv");
         gf::swiglu_q8(F->sh_g, F->sh_u, g.swiglu_shexp, FFs, F->sh_hq, s);
         if (F->prof_on) F->mark("shexp_swiglu");
-        md.gate_phase = 1;
-        gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
-                        Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
-        if (F->prof_on) F->mark("moe_gate_res");
-        md.down_phase = 1;
-        gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
-        if (F->prof_on) F->mark("moe_down_res");
-        // Join & Phase 2:
-        if (do_split) {
-            cudaStreamWaitEvent(s, F->ev_pf2, 0);
-            if (F->prof_on) F->mark("moe_fetch_gu_join");
-            md.gate_phase = 2;
-            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
-                            nullptr, 0, nullptr, 0, nullptr, s);
-            if (F->prof_on) F->mark("moe_gate_fetch");
-            cudaStreamWaitEvent(s, F->ev_pf, 0);
-            if (F->prof_on) F->mark("moe_fetch_dn_join");
-            md.down_phase = 2;
-            gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
-            if (F->prof_on) F->mark("moe_down_fetch");
-        } else {
-            if (md.resident_copy_done != nullptr)
-                gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
-            else
+        if (Ly.exl3) {
+            if (Ly.sh_down.q != nullptr) {
+                const gf::MvJob sd = {Ly.sh_down.q, F->sh_hq, nullptr, F->sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs,
+                                      g.n_embd};
+                if (!gf::mv(&sd, 1, s)) { err = "glm fast: shared expert down"; return false; }
+            }
+            maya::kernels::exl3::MoeArgs xa;
+            xa.plan_ptr = md.plan_ptr;
+            xa.plan_w = md.plan_w;
+            xa.cpu_part = md.cpu_part;
+            xa.cpu_flag = md.cpu_flag;
+            xa.lay = Ly.xl;
+            xa.k = g.n_exp_used;
+            xa.n_embd = g.n_embd;
+            xa.n_ff = g.n_ff_exp;
+            xa.limit = g.swiglu_exp;
+            xa.fetch_src = md.fetch_src;
+            if (md.apf != nullptr) {
+                xa.phase2_mask = &md.apf->phase2_mask;
+                xa.gu_hit_mask = &md.apf->gu_hit_mask;
+                xa.d2d_src = md.apf->d2d_src;
+            }
+            xa.phase = 1;
+            maya::kernels::exl3::moe_gate_up(xa, F->x, nullptr, s);
+            if (F->prof_on) F->mark("moe_gate_res");
+            maya::kernels::exl3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, F->ffn, s);
+            if (F->prof_on) F->mark("moe_down_res");
+            xa.phase = 2;
+            if (do_split) {
+                cudaStreamWaitEvent(s, F->ev_pf2, 0);
+                if (F->prof_on) F->mark("moe_fetch_gu_join");
+                maya::kernels::exl3::moe_gate_up(xa, F->x, nullptr, s);
+                if (F->prof_on) F->mark("moe_gate_fetch");
                 cudaStreamWaitEvent(s, F->ev_pf, 0);
-            if (F->prof_on) F->mark("moe_fetch_join");
-            // Phase 2: fetched experts + bit-exact ordered combine
-            md.gate_phase = 2;
+                if (F->prof_on) F->mark("moe_fetch_dn_join");
+                maya::kernels::exl3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, F->ffn, s);
+                if (F->prof_on) F->mark("moe_down_fetch");
+            } else {
+                if (md.resident_copy_done != nullptr)
+                    gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
+                else
+                    cudaStreamWaitEvent(s, F->ev_pf, 0);
+                if (F->prof_on) F->mark("moe_fetch_join");
+                maya::kernels::exl3::moe_gate_up(xa, F->x, nullptr, s);
+                if (F->prof_on) F->mark("moe_gate_fetch");
+                maya::kernels::exl3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, F->ffn, s);
+                if (F->prof_on) F->mark("moe_down_fetch");
+            }
+        } else {
+            md.gate_phase = 1;
             gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
-                            nullptr, 0, nullptr, 0, nullptr, s);
-            if (F->prof_on) F->mark("moe_gate_fetch");
-            md.down_phase = 2;
+                            Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+            if (F->prof_on) F->mark("moe_gate_res");
+            md.down_phase = 1;
             gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
-            if (F->prof_on) F->mark("moe_down_fetch");
+            if (F->prof_on) F->mark("moe_down_res");
+            // Join & Phase 2:
+            if (do_split) {
+                cudaStreamWaitEvent(s, F->ev_pf2, 0);
+                if (F->prof_on) F->mark("moe_fetch_gu_join");
+                md.gate_phase = 2;
+                gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
+                                nullptr, 0, nullptr, 0, nullptr, s);
+                if (F->prof_on) F->mark("moe_gate_fetch");
+                cudaStreamWaitEvent(s, F->ev_pf, 0);
+                if (F->prof_on) F->mark("moe_fetch_dn_join");
+                md.down_phase = 2;
+                gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+                if (F->prof_on) F->mark("moe_down_fetch");
+            } else {
+                if (md.resident_copy_done != nullptr)
+                    gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
+                else
+                    cudaStreamWaitEvent(s, F->ev_pf, 0);
+                if (F->prof_on) F->mark("moe_fetch_join");
+                // Phase 2: fetched experts + bit-exact ordered combine
+                md.gate_phase = 2;
+                gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
+                                nullptr, 0, nullptr, 0, nullptr, s);
+                if (F->prof_on) F->mark("moe_gate_fetch");
+                md.down_phase = 2;
+                gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+                if (F->prof_on) F->mark("moe_down_fetch");
+            }
         }
         if (md.resident_copy_done == nullptr && md.apf != nullptr) {
             if (F->defer_d2d && F->in_seg_capture) F->d2d_pending = true;
@@ -8478,7 +8545,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         }
         // Self-layer attention-overlapped prefetch: fork IMMEDIATELY after hc_attn(il) onto high-priority F->ps
         // so attn_pred_router + moe_attn_pf_plan + moe_attn_pf_copy ALL run concurrently with Attention!
-        const int npf_layer = (apf_active && Ly.moe && !Ly.exl3) ? (Ly.recr ? F->attn_pf_n : F->attn_pf_dsa_n) : 0;
+        const int npf_layer = (apf_active && Ly.moe) ? (Ly.recr ? F->attn_pf_n : F->attn_pf_dsa_n) : 0;
         if (F->d2d_pending && (npf_layer > 0 || !in_seg_capture)) {
             cudaStreamWaitEvent(s, F->ev_d2d, 0);
             F->d2d_pending = false;
@@ -8747,7 +8814,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
-            const uint64_t reqs = (Ly.moe && !(dev_route_active && !Ly.exl3)) ? 1 : 0;
+            const uint64_t reqs = (Ly.moe && !dev_route_active) ? 1 : 0;
             if (!F->kda_graphs.enqueue(il + 100, key, s, F->expected, reqs, ffn_body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
                 Rc = rc0;   // (the capture ran the host's swaps; nothing ran on the device)
@@ -8758,7 +8825,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (replayed) {
                 std::swap(Rc, Ro);
                 if (Ly.moe) pf_pending = pf_out;
-                if (Ly.moe && dev_route_active && !Ly.exl3) F->dev_route_pending = true;
+                if (Ly.moe && dev_route_active) F->dev_route_pending = true;
             }
             return true;
         }
@@ -8822,7 +8889,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 for (int j = il; j < il1; ++j) {
                     const auto& Lj = F->L[(size_t) j];
                     if (Lj.moe) {
-                        if (dev_route_active && !Lj.exl3) has_dev_moe = true;
+                        if (dev_route_active) has_dev_moe = true;
                         else ++seg_reqs;
                     }
                 }
@@ -8862,7 +8929,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
-            const uint64_t reqs = (Ly.moe && !(dev_route_active && !Ly.exl3)) ? 1 : 0;
+            const uint64_t reqs = (Ly.moe && !dev_route_active) ? 1 : 0;
             const auto single_body = [&]() -> bool {
                 if (!run_layer(il)) return false;
                 if (F->d2d_pending) {
@@ -8884,7 +8951,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (il != l0_) std::swap(Rc, Ro);
                 std::swap(Rc, Ro);
                 if (Ly.moe) pf_pending = pf_out;
-                if (Ly.moe && dev_route_active && !Ly.exl3) F->dev_route_pending = true;
+                if (Ly.moe && dev_route_active) F->dev_route_pending = true;
             }
         } else if (!run_layer(il)) {
             return false;

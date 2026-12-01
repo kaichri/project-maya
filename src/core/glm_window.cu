@@ -881,7 +881,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         const bool scr_dedup = scr_dedup_env >= 0 ? (scr_dedup_env == 1) : batch_fetch;
         int* const scr_eid = scr_dedup ? (int*) (W.scr + 16) : nullptr;
         const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
-        const bool overlap_fetch = fetch_overlap_env && batch_fetch && part == 0 && !multi && !Ly.exl3 &&
+        const bool overlap_fetch = fetch_overlap_env && batch_fetch && part == 0 && !multi &&
                                    !F->all_resident && !win_all_cpu_now &&
                                    W.fetch_s != nullptr && W.ev_routed != nullptr && W.ev_fetched != nullptr;
         static const bool route_fused_env = [] {
@@ -1077,20 +1077,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             return v == nullptr || std::atoi(v) != 0;
         }();
         if (Ly.exl3 && x3_batch && W.wh != nullptr && x3::several_ok()) {
-            gf::MoeWin mw;
-            mw.plan_ptr = W.mplan_ptr + 8 * t0;
-            mw.grp_ptr = W.grp_ptr;
-            mw.grp_start = W.grp_start;
-            mw.grp_ent = W.grp_ent;
-            mw.n_groups = W.n_groups;
-            mw.T = T;
-            mw.k = g.n_exp_used;
-            gf::moe_win_group(mw, s);
             x3::WinArgs xa;
-            xa.grp_ptr = W.grp_ptr;
-            xa.grp_start = W.grp_start;
-            xa.grp_ent = W.grp_ent;
-            xa.n_groups = W.n_groups;
             xa.plan_ptr = W.mplan_ptr + 8 * t0;
             xa.plan_w = W.mplan_w + 8 * t0;
             xa.cpu_part = W.mcpu_part + (size_t) E * t0;
@@ -1108,9 +1095,64 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             xa.n_embd = E;
             xa.n_ff = g.n_ff_exp;
             xa.limit = g.swiglu_exp;
-            if (!x3::win_experts(xa, s)) {
-                err = "glm window: the batched EXL3 experts";
-                return false;
+            if (overlap_fetch) {
+                gf::MoeWinSplit ms;
+                ms.plan_ptr = W.mplan_ptr + 8 * t0;
+                ms.fetch_src = W.mfetch + 8 * t0;
+                ms.grp_ptr_res = W.grp_ptr;
+                ms.grp_start_res = W.grp_start;
+                ms.grp_ent_res = W.grp_ent;
+                ms.n_groups_res = W.n_groups;
+                ms.grp_ptr_fet = W.grp_ptr2;
+                ms.grp_start_fet = W.grp_start2;
+                ms.grp_ent_fet = W.grp_ent2;
+                ms.n_groups_fet = W.n_groups2;
+                ms.T = T;
+                ms.k = g.n_exp_used;
+                gf::moe_win_group_split(ms, s);
+                // Pass 1: resident VRAM experts while fetch_s copies fetched experts over PCIe in parallel!
+                xa.grp_ptr = W.grp_ptr;
+                xa.grp_start = W.grp_start;
+                xa.grp_ent = W.grp_ent;
+                xa.n_groups = W.n_groups;
+                xa.do_experts = true;
+                xa.do_combine = false;
+                if (!x3::win_experts(xa, s)) {
+                    err = "glm window: the batched EXL3 resident experts";
+                    return false;
+                }
+                if (prof_b) W.mark("moe_res_exp", s);
+                cudaStreamWaitEvent(s, W.ev_fetched, 0);
+                if (prof_b) W.mark("moe_fetch_wait", s);
+                // Pass 2: fetched experts + combine all entries in exact plan order
+                xa.grp_ptr = W.grp_ptr2;
+                xa.grp_start = W.grp_start2;
+                xa.grp_ent = W.grp_ent2;
+                xa.n_groups = W.n_groups2;
+                xa.do_experts = true;
+                xa.do_combine = true;
+                if (!x3::win_experts(xa, s)) {
+                    err = "glm window: the batched EXL3 fetched experts";
+                    return false;
+                }
+            } else {
+                gf::MoeWin mw;
+                mw.plan_ptr = W.mplan_ptr + 8 * t0;
+                mw.grp_ptr = W.grp_ptr;
+                mw.grp_start = W.grp_start;
+                mw.grp_ent = W.grp_ent;
+                mw.n_groups = W.n_groups;
+                mw.T = T;
+                mw.k = g.n_exp_used;
+                gf::moe_win_group(mw, s);
+                xa.grp_ptr = W.grp_ptr;
+                xa.grp_start = W.grp_start;
+                xa.grp_ent = W.grp_ent;
+                xa.n_groups = W.n_groups;
+                if (!x3::win_experts(xa, s)) {
+                    err = "glm window: the batched EXL3 experts";
+                    return false;
+                }
             }
         } else if (Ly.exl3) {
             // EXL3: each token's routed experts on the token path's kernels (its own plan, F32 input and host part)

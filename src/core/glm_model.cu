@@ -3340,6 +3340,75 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             }
             std::fprintf(stderr, "glm pack: CUDA%d EXL3: %zu safetensors, %zu matrices, %zu expert layers\n", dev_,
                          xt.files.size(), xt.mats.size(), xt.layers.size());
+            // 3c. Unified engine EXL3 auto-profile (MAYA_GLM_AUTO_PROFILE=1): detect EXL3 4.05 (K2=8) vs 3.05 (K2=6)
+            if (getenv("MAYA_GLM_SLOW") == nullptr && n_parts_ == 1 && getenv("MAYA_GLM_AUTO_PROFILE") != nullptr &&
+                std::atoi(getenv("MAYA_GLM_AUTO_PROFILE")) != 0 && g_.n_expert == 288 && xt.layers.size() >= 42) {
+                int k2_ref = -1;
+                auto it7 = xt.layers.find(7);
+                if (it7 != xt.layers.end()) k2_ref = it7->second.k2[0];
+                const bool is_exl3_405 = (k2_ref == 8);
+                const bool is_exl3_305 = (k2_ref == 6);
+                if (is_exl3_405 || is_exl3_305) {
+                    auto set_if_unset = [](const char* k, const char* v) {
+                        if (getenv(k) != nullptr) return;
+#ifdef _WIN32
+                        _putenv_s(k, v);
+#else
+                        setenv(k, v, 0);
+#endif
+                    };
+                    set_if_unset("MAYA_GLM_PIN_PIECE_MB", "256");
+                    set_if_unset("MAYA_GLM_MTP_DECODE", "0");
+                    set_if_unset("MAYA_GLM_AHEAD", "0");
+                    set_if_unset("MAYA_GLM_NO_SPEC", "1");
+                    set_if_unset("MAYA_GLM_RAM_RESIDENT", "1");
+                    set_if_unset("MAYA_GLM_RAM_BALANCED", "1");
+                    set_if_unset("MAYA_GLM_RAM_MIRROR", "1");
+                    set_if_unset("MAYA_GLM_PROMOTE_MIN", "4");
+                    set_if_unset("MAYA_GLM_PROMOTE", "0");
+                    set_if_unset("MAYA_GLM_DUAL_EMA", "1");
+                    set_if_unset("MAYA_GLM_SOFT_SPARE", "1");
+                    set_if_unset("MAYA_GLM_SOFT_UNCOND", "1");
+                    set_if_unset("MAYA_GLM_EMA_GFAST", "0.70");
+                    set_if_unset("MAYA_GLM_EMA_GSLOW", "0.97");
+                    set_if_unset("MAYA_GLM_EMA_WFAST", "0.75");
+                    set_if_unset("MAYA_GLM_NEAR_WF", "0.50");
+                    set_if_unset("MAYA_GLM_NEAR_WS", "0.25");
+                    set_if_unset("MAYA_GLM_NEAR_K", "16");
+                    set_if_unset("MAYA_GLM_MARKOV_W", "0.35");
+                    set_if_unset("MAYA_GLM_COOC_W", "0.25");
+                    set_if_unset("MAYA_GLM_MARKOV_DECAY", "0.96");
+                    set_if_unset("MAYA_VRAM_LATE_MB", "0");
+                    set_if_unset("MAYA_GLM_FORK_OVERLAP", "1");
+                    set_if_unset("MAYA_GLM_SPLIT_FETCH", "1");
+                    set_if_unset("MAYA_GLM_DEV_ROUTE", "1");
+                    set_if_unset("MAYA_GLM_CPU_PLAN", "000000000");
+                    set_if_unset("MAYA_GLM_ATTN_PF_N", "1");
+                    set_if_unset("MAYA_GLM_ATTN_PF_RANK", "8");
+                    set_if_unset("MAYA_GLM_ATTN_PF_RESCALE", "1");
+                    set_if_unset("MAYA_GLM_ATTN_PF_FUSED", "2");
+                    set_if_unset("MAYA_GLM_ATTN_PF_HC", "2");
+                    set_if_unset("MAYA_GLM_APF_PLAN_BLOCKS", "36");
+                    set_if_unset("MAYA_GLM_BND_OVERLAP", "1");
+                    set_if_unset("MAYA_GLM_SEG_GRAPH", "1");
+                    set_if_unset("MAYA_GLM_DEFER_D2D", "1");
+                    set_if_unset("MAYA_GLM_DSA_GRAPH", "1");
+                    set_if_unset("MAYA_GLM_GHOST_WIN", "16");
+                    set_if_unset("MAYA_GLM_ATTN_PF_GU_MASK", "0x40613767010");
+                    set_if_unset("MAYA_GLM_ATTN_PF_GU_MARGIN", "0.04");
+                    if (is_exl3_305) {
+                        set_if_unset("MAYA_GLM_FETCH_BLOCKS", "24");
+                        set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "16");
+                        set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-m");
+                        std::fprintf(stderr, "glm auto-profile: CUDA%d detected EXL3 3.05 bpw (K2=6) -> EXL3-305 native profile\n", dev_);
+                    } else {
+                        set_if_unset("MAYA_GLM_FETCH_BLOCKS", "20");
+                        set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "20");
+                        set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-l");
+                        std::fprintf(stderr, "glm auto-profile: CUDA%d detected EXL3 4.05 bpw (K2=8) -> EXL3-405 native profile\n", dev_);
+                    }
+                }
+            }
         } else if (!xe.empty()) {
             err = "pack: " + xe;
             return false;
