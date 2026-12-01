@@ -3260,6 +3260,30 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                                      "gu_margin=0.04, builtin quotas)\n",
                              dev_, (unsigned long long) auto_blob_max, auto_gu7, auto_d7);
             }
+            if (dflash_on_) {
+                // Validated GPU-only DFlash2 verify-window profile (only active when --dflash is passed; native untouched)
+                set_if_unset("MAYA_GLM_WIN_STAGGER", "0");
+                set_if_unset("MAYA_GLM_WIN_SCRATCH", "24");
+                set_if_unset("MAYA_GLM_WIN_FETCH_BATCH", "1");
+                set_if_unset("MAYA_GLM_WIN_SCR_DEDUP", "1");
+                set_if_unset("MAYA_GLM_WIN_FETCH_OVERLAP", "1");
+                set_if_unset("MAYA_GLM_WIN_FORK_SH", "1");
+                set_if_unset("MAYA_GLM_WIN_SPLIT_FETCH", "1");
+                set_if_unset("MAYA_GLM_WIN_FETCH_SMS", "24");
+                set_if_unset("MAYA_GLM_WIN_ROUTE_FUSED", "1");
+                set_if_unset("MAYA_GLM_WIN_ROUTE_GLOBAL", "1");
+                set_if_unset("MAYA_GLM_WIN_PROMO_MAX_T", "7");
+                set_if_unset("MAYA_GLM_WIN_PROMO_MIN_FREQ", "2");
+                set_if_unset("MAYA_GLM_WIN_ACCEPT_ONLY", "0");
+                set_if_unset("MAYA_GLM_WIN_KDA_FUSED", "1");
+                set_if_unset("MAYA_GLM_WIN_HC_ROWS", "1");
+                set_if_unset("MAYA_GLM_DFLASH_GPU_STAGE", "0");
+                set_if_unset("MAYA_GLM_DFLASH_MAX", "7");
+                set_if_unset("MAYA_GLM_DFLASH_PMIN", "0.95");
+                std::fprintf(stderr, "glm auto-profile: CUDA%d DFlash2 GPU-only verify profile active "
+                                     "(scr=24, overlap+fork_sh+split_fetch, global_route, promo_max_t=7, p_min=0.95)\n",
+                             dev_);
+            }
         } else {
             std::fprintf(stderr, "glm auto-profile: CUDA%d unrecognized pack (n_moe=%d, n_exp=%d, blob_max=%llu) "
                                  "-> keeping explicit/default flags\n",
