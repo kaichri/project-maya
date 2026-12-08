@@ -730,7 +730,6 @@ void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long
 void moe_fetch_win_range(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
                          size_t off_bytes, size_t end_bytes, cudaStream_t s, int max_blocks = 0);
 void moe_fetch_range(const MoeDev& d, int k, size_t off_bytes, size_t end_bytes, cudaStream_t s);
-void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.

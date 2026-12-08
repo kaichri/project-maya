@@ -2218,10 +2218,6 @@ bool Glm5Model::fast_setup(std::string& err) {
                 F->ema_fast.assign((size_t) F->n_keys, 0.0f);
                 F->ema_slow.assign((size_t) F->n_keys, 0.0f);
                 F->ema_routed.assign((size_t) NL, 0);
-                if (const char* v = getenv("MAYA_GLM_WIN_ACCEPT_ONLY"))
-                    F->win_accept_only = std::atoi(v) != 0;
-                F->win_route_ids.assign((size_t) NL * 16u * 8u, -1);
-                F->win_route_fetch.assign((size_t) NL * 16u, 0u);
                 if (F->markov_w > 0.0f) F->markov_mat.assign((size_t) NL * (size_t) g.n_expert * (size_t) g.n_expert, 0.0f);
                 if (F->cooc_w > 0.0f) F->cooc_mat.assign((size_t) NL * (size_t) g.n_expert * (size_t) g.n_expert, 0.0f);
                 if (F->markov_w > 0.0f || F->cooc_w > 0.0f) {
@@ -7936,81 +7932,12 @@ bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
             const float mw = F->markov_w, cw = F->cooc_w, md = F->markov_decay;
             const int K = std::min(8, g.n_exp_used);
             // BUG-7 fix: ensure tok_step advances on non-dev_route tokens so ghost_win stays active when DEV_ROUTE=0.
-            if (!tok_stepped && !(F->win_accept_only && F->win_route_T > 0 && !F->win_route_ids.empty())) {
+            if (!tok_stepped) {
                 bool any_routed = false;
                 for (int il = l0_; il < lt_; ++il) {
                     if (F->L[(size_t) il].moe && F->ema_routed[(size_t) il]) { any_routed = true; break; }
                 }
                 if (any_routed) ++F->tok_step;
-            }
-            // Replay buffered verify-window routes ONLY for accepted tokens [0 .. nk-1] (zero draft pollution!).
-            if (F->win_accept_only && F->win_route_T > 0 && !F->win_route_ids.empty()) {
-                const int nk = std::max(1, std::min(F->win_route_T, F->win_route_keep > 0 ? F->win_route_keep : F->win_route_T));
-                for (int wt = 0; wt < nk; ++wt) {
-                    ++F->tok_step;
-                    const bool is_last = (wt + 1 == nk);
-                    for (int il = l0_; il < lt_; ++il) {
-                        if (!F->L[(size_t) il].moe) continue;
-                        const size_t base = (size_t) il * (size_t) NE;
-                        const int* wids = F->win_route_ids.data() + ((size_t) il * 16u + (size_t) wt) * 8u;
-                        if (wids[0] < 0) continue;
-                        const unsigned int wfet = F->win_route_fetch[(size_t) il * 16u + (size_t) wt];
-                        for (int i = 0; i < K; ++i) {
-                            const int e = wids[i];
-                            if (e < 0 || e >= NE) continue;
-                            const size_t key = base + (size_t) e;
-                            const float rw = F->ema_rank_w ? (1.35f - 0.10f * (float) i) : 1.0f;
-                            F->ema_fast[key] += rw;
-                            F->ema_slow[key] += rw;
-                            if (F->ghost_win > 0 && ((wfet >> i) & 1u) != 0u && !F->evict_tok.empty()) {
-                                const uint64_t et = F->evict_tok[key];
-                                if (et > 0 && F->tok_step > et && (F->tok_step - et) <= (uint64_t) F->ghost_win) {
-                                    const float sc_g = 1.0f - 0.5f * (float) (F->tok_step - et) / (float) F->ghost_win;
-                                    F->ema_fast[key] += F->ghost_bf * sc_g;
-                                    F->ema_slow[key] += F->ghost_bs * sc_g;
-                                }
-                            }
-                        }
-                        if (is_last) {
-                            if (!F->curr_route_ids.empty())
-                                for (int i = 0; i < K; ++i) F->curr_route_ids[(size_t) il * 8u + (size_t) i] = wids[i];
-                            F->ema_routed[(size_t) il] = 1;
-                        } else {
-                            if ((do_markov || do_cooc) && NE <= 512 && !F->prev_route_ids.empty()) {
-                                int* prv = F->prev_route_ids.data() + (size_t) il * 8u;
-                                if (do_markov && prv[0] >= 0) {
-                                    float* mat = F->markov_mat.data() + (size_t) il * (size_t) NE * (size_t) NE;
-                                    for (int i = 0; i < K; ++i) {
-                                        const int pe = prv[i];
-                                        if (pe < 0 || pe >= NE) continue;
-                                        float* row = mat + (size_t) pe * (size_t) NE;
-                                        for (int e = 0; e < NE; ++e) row[e] *= md;
-                                        for (int j = 0; j < K; ++j)
-                                            if (wids[j] >= 0 && wids[j] < NE) row[wids[j]] += 1.0f;
-                                    }
-                                }
-                                if (do_cooc) {
-                                    float* mat = F->cooc_mat.data() + (size_t) il * (size_t) NE * (size_t) NE;
-                                    for (int i = 0; i < K; ++i) {
-                                        const int ce = wids[i];
-                                        if (ce < 0 || ce >= NE) continue;
-                                        float* row = mat + (size_t) ce * (size_t) NE;
-                                        for (int e = 0; e < NE; ++e) row[e] *= md;
-                                        for (int j = 0; j < K; ++j)
-                                            if (wids[j] >= 0 && wids[j] < NE && wids[j] != ce) row[wids[j]] += 1.0f;
-                                    }
-                                }
-                                for (int i = 0; i < K; ++i) prv[i] = wids[i];
-                            }
-                            for (int e = 0; e < NE; ++e) {
-                                F->ema_fast[base + (size_t) e] *= gf;
-                                F->ema_slow[base + (size_t) e] *= gs;
-                            }
-                        }
-                    }
-                }
-                F->win_route_T = 0;
-                F->win_route_keep = 0;
             }
             float pred_buf[512];
             for (int il = l0_; il < lt_; ++il) {
@@ -8769,14 +8696,8 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
             if (F->prof_on) F->mark("moe_gate_resident");
             md.gate_phase = 2;
         }
-        static const bool grouped_fetch = [] {
-            const char* value = getenv("MAYA_GLM_GROUPED_FETCH");
-            return value != nullptr && std::atoi(value) != 0;
-        }();
         if (md.resident_copy_done)
             gf::moe_fetch_resident_copy_engine(md, g.n_exp_used, Ly.blob, s);
-        else if (grouped_fetch && F->ram_resident && !rows)
-            gf::moe_fetch_resident_grouped(md, g.n_exp_used, Ly.blob, s);
         else
             gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
         if (F->prof_on) F->mark("moe_fetch");
