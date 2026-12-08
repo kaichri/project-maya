@@ -8427,8 +8427,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         return v != nullptr ? std::atoi(v) : 0;
     }();
     const bool exl3_phase_ok = !Ly.exl3 || maya::kernels::exl3::moe_phase_supported(Ly.xl, {});
-    const bool sh_apart_ok = Ly.exl3 || !glmdsa::shexp_down_apart(g.arch, Ly.sh_down.q != nullptr, Ly.sh_down.type);
-    if (fork_ovl > 0 && exl3_phase_ok && sh_apart_ok && F->ram_resident_warm && !pred && n_ah == 0 &&
+    if (fork_ovl > 0 && exl3_phase_ok && F->ram_resident_warm && !pred && n_ah == 0 &&
         !F->all_resident && !mtp_dec_ && !dflash_on_ && F->win.pipe_t < 0 && n_parts_ == 1) {
         if (!gf::mv(&j[0], 1, s)) { err = "glm fast: router"; return false; }
         if (F->prof_on) F->mark("router_mv");
@@ -8528,12 +8527,18 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
                 if (F->prof_on) F->mark("moe_down_fetch");
             }
         } else {
+            bool sh_apart = false;
+            if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
+                err = "glm fast: fork_ovl shared expert down";
+                return false;
+            }
+            const float* sh_out_ptr = Ly.sh_down.q != nullptr ? F->sh_out : nullptr;
             md.gate_phase = 1;
             gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, F->xq, F->hq,
-                            Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+                            sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
             if (F->prof_on) F->mark("moe_gate_res");
             md.down_phase = 1;
-            gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+            gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, sh_out_ptr, F->ffn, s);
             if (F->prof_on) F->mark("moe_down_res");
             // Join & Phase 2:
             if (do_split) {
@@ -8546,7 +8551,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
                 cudaStreamWaitEvent(s, F->ev_pf, 0);
                 if (F->prof_on) F->mark("moe_fetch_dn_join");
                 md.down_phase = 2;
-                gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+                gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, sh_out_ptr, F->ffn, s);
                 if (F->prof_on) F->mark("moe_down_fetch");
             } else {
                 if (md.resident_copy_done != nullptr)
@@ -8560,7 +8565,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
                                 nullptr, 0, nullptr, 0, nullptr, s);
                 if (F->prof_on) F->mark("moe_gate_fetch");
                 md.down_phase = 2;
-                gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, F->sh_out, F->ffn, s);
+                gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq, sh_out_ptr, F->ffn, s);
                 if (F->prof_on) F->mark("moe_down_fetch");
             }
         }
@@ -8856,7 +8861,6 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         const auto& Ly = F->L[(size_t) il];
         if (!Ly.moe) continue;
         if (Ly.exl3 && !maya::kernels::exl3::moe_phase_supported(Ly.xl, {})) { all_fork_phase_ok = false; break; }
-        if (!Ly.exl3 && glmdsa::shexp_down_apart(g.arch, Ly.sh_down.q != nullptr, Ly.sh_down.type)) { all_fork_phase_ok = false; break; }
     }
     const bool no_req_pf = glmknob::get(glmknob::PrefetchN, F->max_pf) == 0;
     const bool dev_route_active = F->dev_route_on && fork_ovl_gl > 0 && all_fork_phase_ok && F->ram_mirror &&
