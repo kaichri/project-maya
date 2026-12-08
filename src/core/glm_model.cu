@@ -21,6 +21,7 @@
 #include "maya/core/glm_dsa_spec.hpp"   // glm-dsa B11.2
 #include "maya/core/glm_pool_classes.hpp"   // glm-dsa B3.7
 #include "maya/core/glm_cpu_affinity.hpp"   // glm-dsa B15.5
+#include "maya/core/glm_adaptive_policy.hpp"
 
 #include "maya/kernels/glm_dsa.hpp"
 #include "maya/kernels/glm_fast.hpp"
@@ -3114,6 +3115,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     pack_layers_.assign((size_t) g_.n_layers, NativeLayer{});
     int auto_n_moe = 0, auto_gu7 = -1, auto_d7 = -1, auto_d3 = -1;
     uint64_t auto_blob_max = 0;
+    uint64_t auto_total_expert_bytes = 0;
     {
         std::ifstream ne(pack_dir + "/native_experts.txt");
         std::string line;
@@ -3129,6 +3131,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             if (layer < 0 || layer >= g_.n_layers) continue;
             ++auto_n_moe;
             if (blob > auto_blob_max) auto_blob_max = blob;
+            auto_total_expert_bytes += blob * (uint64_t) g_.n_expert;
             if (layer == 3) auto_d3 = dty;
             if (layer == 7) { auto_gu7 = gu; auto_d7 = dty; }
             NativeLayer nl;
@@ -3184,95 +3187,11 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         }
     }
 
-    if (!dflash_path_.empty() && getenv("MAYA_GLM_AUTO_PROFILE") != nullptr &&
-        std::atoi(getenv("MAYA_GLM_AUTO_PROFILE")) != 0) {
-        err = "GLM local auto-profile supports native decode only; disable MAYA_GLM_AUTO_PROFILE for DFlash2";
+    const auto adaptive_mode =
+        maya::core::glmadapt::parse_policy_mode(getenv("MAYA_GLM_POLICY"), getenv("MAYA_GLM_AUTO_PROFILE"));
+    if (!dflash_path_.empty() && adaptive_mode != maya::core::glmadapt::PolicyMode::Off) {
+        err = "GLM local adaptive policy / auto-profile supports native decode only; disable MAYA_GLM_AUTO_PROFILE / MAYA_GLM_POLICY for DFlash2";
         return false;
-    }
-
-    // 3a. Unified engine auto-profile (MAYA_GLM_AUTO_PROFILE=1): detect Maya-M vs Maya-L from exact expert
-    //     signatures and set validated model-specific defaults only for env vars not explicitly overridden.
-    //     Note: fast_mode_ is assigned later (~line 3356), so check MAYA_GLM_SLOW directly here.
-    if (getenv("MAYA_GLM_SLOW") == nullptr && n_parts_ == 1 && getenv("MAYA_GLM_AUTO_PROFILE") != nullptr &&
-        std::atoi(getenv("MAYA_GLM_AUTO_PROFILE")) != 0) {
-        const bool is_maya_m = (auto_n_moe == 42 && g_.n_expert == 288 && auto_blob_max == 8978432ull &&
-                                auto_gu7 == 22 && auto_d7 == 18 && auto_d3 == 21);
-        const bool is_maya_l = (auto_n_moe == 42 && g_.n_expert == 288 && auto_blob_max == 12976128ull &&
-                                auto_gu7 == 21 && auto_d7 == 23 && auto_d3 == 13);
-        if (is_maya_m || is_maya_l) {
-            auto set_if_unset = [](const char* k, const char* v) {
-                if (getenv(k) != nullptr) return;
-#ifdef _WIN32
-                _putenv_s(k, v);
-#else
-                setenv(k, v, 0);
-#endif
-            };
-            // Shared validated native GPU-only v3/v2 engine parameters
-            set_if_unset("MAYA_GLM_PIN_PIECE_MB", "256");
-            set_if_unset("MAYA_GLM_MTP_DECODE", "0");
-            set_if_unset("MAYA_GLM_AHEAD", "0");
-            set_if_unset("MAYA_GLM_NO_SPEC", "1");
-            set_if_unset("MAYA_GLM_RAM_RESIDENT", "1");
-            set_if_unset("MAYA_GLM_RAM_BALANCED", "1");
-            set_if_unset("MAYA_GLM_RAM_MIRROR", "1");
-            set_if_unset("MAYA_GLM_PROMOTE_MIN", "4");
-            set_if_unset("MAYA_GLM_PROMOTE", "0");
-            set_if_unset("MAYA_GLM_DUAL_EMA", "1");
-            set_if_unset("MAYA_GLM_SOFT_SPARE", "1");
-            set_if_unset("MAYA_GLM_SOFT_UNCOND", "1");
-            set_if_unset("MAYA_GLM_EMA_GFAST", "0.70");
-            set_if_unset("MAYA_GLM_EMA_GSLOW", "0.97");
-            set_if_unset("MAYA_GLM_EMA_WFAST", "0.75");
-            set_if_unset("MAYA_GLM_NEAR_WF", "0.50");
-            set_if_unset("MAYA_GLM_NEAR_WS", "0.25");
-            set_if_unset("MAYA_GLM_NEAR_K", "16");
-            set_if_unset("MAYA_GLM_MARKOV_W", "0.35");
-            set_if_unset("MAYA_GLM_COOC_W", "0.25");
-            set_if_unset("MAYA_GLM_MARKOV_DECAY", "0.96");
-            set_if_unset("MAYA_VRAM_LATE_MB", "0");
-            set_if_unset("MAYA_GLM_FORK_OVERLAP", "1");
-            set_if_unset("MAYA_GLM_SPLIT_FETCH", "1");
-            set_if_unset("MAYA_GLM_DEV_ROUTE", "1");
-            set_if_unset("MAYA_GLM_CPU_PLAN", "000000000");
-            set_if_unset("MAYA_GLM_ATTN_PF_N", "1");
-            set_if_unset("MAYA_GLM_ATTN_PF_RANK", "8");
-            set_if_unset("MAYA_GLM_ATTN_PF_RESCALE", "1");
-            set_if_unset("MAYA_GLM_ATTN_PF_FUSED", "2");
-            set_if_unset("MAYA_GLM_ATTN_PF_HC", "2");
-            set_if_unset("MAYA_GLM_APF_PLAN_BLOCKS", "36");
-            set_if_unset("MAYA_GLM_BND_OVERLAP", "1");
-            set_if_unset("MAYA_GLM_SEG_GRAPH", "1");
-            set_if_unset("MAYA_GLM_DEFER_D2D", "1");
-            set_if_unset("MAYA_GLM_DSA_GRAPH", "1");
-            set_if_unset("MAYA_GLM_GHOST_WIN", "16");
-            if (is_maya_m) {
-                // Model-specific validated Maya-M v3 parameters (full APF; GU-only costs -0.31 tok/s on Maya-M)
-                set_if_unset("MAYA_GLM_FETCH_BLOCKS", "24");
-                set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "16");
-                set_if_unset("MAYA_GLM_ATTN_PF_GU_MASK", "0x0");
-                set_if_unset("MAYA_GLM_ATTN_PF_GU_MARGIN", "0.0");
-                set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-m");
-                std::fprintf(stderr, "glm auto-profile: CUDA%d detected Maya-M (42 MoE, blob_max=%llu, gu=%d/d=%d) "
-                                     "-> Maya-M v3 native profile (fetch_blk=24, apf_blk=16, gu_mask=0x0, builtin quotas)\n",
-                             dev_, (unsigned long long) auto_blob_max, auto_gu7, auto_d7);
-            } else {
-                // Model-specific validated Maya-L v2 parameters (15-layer GU-only APF + margin 0.04)
-                set_if_unset("MAYA_GLM_FETCH_BLOCKS", "20");
-                set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "20");
-                set_if_unset("MAYA_GLM_ATTN_PF_GU_MASK", "0x40613767010");
-                set_if_unset("MAYA_GLM_ATTN_PF_GU_MARGIN", "0.04");
-                set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-l");
-                std::fprintf(stderr, "glm auto-profile: CUDA%d detected Maya-L (42 MoE, blob_max=%llu, gu=%d/d=%d) "
-                                     "-> Maya-L v2 native profile (fetch_blk=20, apf_blk=20, gu_mask=0x40613767010, "
-                                     "gu_margin=0.04, builtin quotas)\n",
-                             dev_, (unsigned long long) auto_blob_max, auto_gu7, auto_d7);
-            }
-        } else if (auto_n_moe > 0) {
-            std::fprintf(stderr, "glm auto-profile: CUDA%d unrecognized pack (n_moe=%d, n_exp=%d, blob_max=%llu) "
-                                 "-> keeping explicit/default flags\n",
-                         dev_, auto_n_moe, g_.n_expert, (unsigned long long) auto_blob_max);
-        }
     }
 
     if (!glm_forward_available(g_, err)) return false;   // glm-dsa: glm-dsa stops here until its forward exists
@@ -3324,79 +3243,68 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             }
             std::fprintf(stderr, "glm pack: CUDA%d EXL3: %zu safetensors, %zu matrices, %zu expert layers\n", dev_,
                          xt.files.size(), xt.mats.size(), xt.layers.size());
-            // 3c. Unified engine EXL3 auto-profile (MAYA_GLM_AUTO_PROFILE=1): detect EXL3 4.05 (K2=8) vs 3.05 (K2=6)
-            if (getenv("MAYA_GLM_SLOW") == nullptr && n_parts_ == 1 && getenv("MAYA_GLM_AUTO_PROFILE") != nullptr &&
-                std::atoi(getenv("MAYA_GLM_AUTO_PROFILE")) != 0 && g_.n_expert == 288 && xt.layers.size() >= 42) {
-                int k2_ref = -1;
-                auto it7 = xt.layers.find(7);
-                if (it7 != xt.layers.end()) k2_ref = it7->second.k2[0];
-                const bool is_exl3_405 = (k2_ref == 8);
-                const bool is_exl3_305 = (k2_ref == 6);
-                if (is_exl3_405 || is_exl3_305) {
-                    auto set_if_unset = [](const char* k, const char* v) {
-                        if (getenv(k) != nullptr) return;
-#ifdef _WIN32
-                        _putenv_s(k, v);
-#else
-                        setenv(k, v, 0);
-#endif
-                    };
-                    set_if_unset("MAYA_GLM_PIN_PIECE_MB", "256");
-                    set_if_unset("MAYA_GLM_MTP_DECODE", "0");
-                    set_if_unset("MAYA_GLM_AHEAD", "0");
-                    set_if_unset("MAYA_GLM_NO_SPEC", "1");
-                    set_if_unset("MAYA_GLM_RAM_RESIDENT", "1");
-                    set_if_unset("MAYA_GLM_RAM_BALANCED", "1");
-                    set_if_unset("MAYA_GLM_RAM_MIRROR", "1");
-                    set_if_unset("MAYA_GLM_PROMOTE_MIN", "4");
-                    set_if_unset("MAYA_GLM_PROMOTE", "0");
-                    set_if_unset("MAYA_GLM_DUAL_EMA", "1");
-                    set_if_unset("MAYA_GLM_SOFT_SPARE", "1");
-                    set_if_unset("MAYA_GLM_SOFT_UNCOND", "1");
-                    set_if_unset("MAYA_GLM_EMA_GFAST", "0.70");
-                    set_if_unset("MAYA_GLM_EMA_GSLOW", "0.97");
-                    set_if_unset("MAYA_GLM_EMA_WFAST", "0.75");
-                    set_if_unset("MAYA_GLM_NEAR_WF", "0.50");
-                    set_if_unset("MAYA_GLM_NEAR_WS", "0.25");
-                    set_if_unset("MAYA_GLM_NEAR_K", "16");
-                    set_if_unset("MAYA_GLM_MARKOV_W", "0.35");
-                    set_if_unset("MAYA_GLM_COOC_W", "0.25");
-                    set_if_unset("MAYA_GLM_MARKOV_DECAY", "0.96");
-                    set_if_unset("MAYA_VRAM_LATE_MB", "0");
-                    set_if_unset("MAYA_GLM_FORK_OVERLAP", "1");
-                    set_if_unset("MAYA_GLM_SPLIT_FETCH", "1");
-                    set_if_unset("MAYA_GLM_DEV_ROUTE", "1");
-                    set_if_unset("MAYA_GLM_CPU_PLAN", "000000000");
-                    set_if_unset("MAYA_GLM_ATTN_PF_N", "1");
-                    set_if_unset("MAYA_GLM_ATTN_PF_RANK", "8");
-                    set_if_unset("MAYA_GLM_ATTN_PF_RESCALE", "1");
-                    set_if_unset("MAYA_GLM_ATTN_PF_FUSED", "2");
-                    set_if_unset("MAYA_GLM_ATTN_PF_HC", "2");
-                    set_if_unset("MAYA_GLM_APF_PLAN_BLOCKS", "36");
-                    set_if_unset("MAYA_GLM_BND_OVERLAP", "1");
-                    set_if_unset("MAYA_GLM_SEG_GRAPH", "1");
-                    set_if_unset("MAYA_GLM_DEFER_D2D", "1");
-                    set_if_unset("MAYA_GLM_DSA_GRAPH", "1");
-                    set_if_unset("MAYA_GLM_GHOST_WIN", "16");
-                    set_if_unset("MAYA_GLM_ATTN_PF_GU_MASK", "0x40613767010");
-                    set_if_unset("MAYA_GLM_ATTN_PF_GU_MARGIN", "0.04");
-                    if (is_exl3_305) {
-                        set_if_unset("MAYA_GLM_FETCH_BLOCKS", "24");
-                        set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "16");
-                        set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-m");
-                        std::fprintf(stderr, "glm auto-profile: CUDA%d detected EXL3 3.05 bpw (K2=6) -> EXL3-305 native profile\n", dev_);
-                    } else {
-                        set_if_unset("MAYA_GLM_FETCH_BLOCKS", "20");
-                        set_if_unset("MAYA_GLM_ATTN_PF_BLOCKS", "20");
-                        set_if_unset("MAYA_GLM_QUOTA_BUILTIN", "maya-l");
-                        std::fprintf(stderr, "glm auto-profile: CUDA%d detected EXL3 4.05 bpw (K2=8) -> EXL3-405 native profile\n", dev_);
-                    }
-                }
-            }
         } else if (!xe.empty()) {
             err = "pack: " + xe;
             return false;
         }
+    }
+
+    // 3c. Unified hardware-adaptive optimization policy (MAYA_GLM_POLICY=auto|performance|conservative|off
+    //     or MAYA_GLM_AUTO_PROFILE=1). Computes real HardwareCapabilities + ModelCapabilities + ResourceBudget
+    //     for both GGUF and EXL3 packs, with full manual env-var override priority.
+    if (getenv("MAYA_GLM_SLOW") == nullptr && n_parts_ == 1 &&
+        adaptive_mode != maya::core::glmadapt::PolicyMode::Off) {
+        using namespace maya::core::glmadapt;
+        HardwareCapabilities hw;
+        hw.device_index = dev_;
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev_) == cudaSuccess) {
+            hw.gpu_name = prop.name;
+            hw.cc_major = prop.major;
+            hw.cc_minor = prop.minor;
+            hw.sm_count = prop.multiProcessorCount;
+            hw.vram_total_bytes = (uint64_t) prop.totalGlobalMem;
+        }
+        size_t free_v = 0, total_v = 0;
+        if (cudaMemGetInfo(&free_v, &total_v) == cudaSuccess) {
+            hw.vram_free_bytes = (uint64_t) free_v;
+            if (total_v > 0) hw.vram_total_bytes = (uint64_t) total_v;
+        }
+        detect_host_memory(hw.ram_total_bytes, hw.ram_avail_bytes, hw.pin_budget_bytes);
+        hw.cpu_l3_bytes = detect_cpu_l3_bytes();
+        apply_simulation_overrides(hw);
+
+        ModelCapabilities mc;
+        mc.n_experts = g_.n_expert;
+        mc.is_exl3 = exl3_;
+        mc.gu7 = auto_gu7;
+        mc.d7 = auto_d7;
+        mc.d3 = auto_d3;
+        if (exl3_) {
+            mc.n_moe_layers = (int) xt.layers.size();
+            auto it7 = xt.layers.find(7);
+            if (it7 != xt.layers.end()) mc.exl3_k2_ref = it7->second.k2[0];
+            uint64_t ex_tot = 0, ex_max = 0;
+            for (const auto& nl : pack_layers_) {
+                if (nl.layer < 0 || nl.fmt.gu_type != x3::kTypeEXL3) continue;
+                uint64_t b = 0;
+                for (int r = 0; r < 3; ++r)
+                    for (int j = 0; j < 3; ++j) b += nl.x_piece(r, j);
+                if (b > ex_max) ex_max = b;
+                ex_tot += b * (uint64_t) g_.n_expert;
+            }
+            mc.total_expert_bytes = ex_tot;
+            mc.blob_max_bytes = ex_max;
+        } else {
+            mc.n_moe_layers = auto_n_moe;
+            mc.total_expert_bytes = auto_total_expert_bytes;
+            mc.blob_max_bytes = auto_blob_max;
+        }
+        mc.quant_class = classify_quant(mc);
+        const ResourceBudget budget = compute_resource_budget(hw, mc);
+        const OptimizationPolicy pol = build_policy(adaptive_mode, hw, mc, budget);
+        apply_policy_to_env(pol);
+        log_policy_diagnostics(hw, mc, budget, pol);
     }
 
     // 4. the dense tensors: dequantize everything into the F32 device arena.  F32 rows come

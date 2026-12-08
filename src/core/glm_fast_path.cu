@@ -27,6 +27,7 @@
 #include "maya/core/glm_dsa_spec.hpp"   // glm-dsa B11.2 / B11.3
 #include "maya/core/glm_ngram_draft.hpp"   // glm-dsa B14.13
 #include "maya/core/glm_cpu_affinity.hpp"   // glm-dsa B15.5
+#include "maya/core/glm_adaptive_policy.hpp"
 #include "maya/core/glm_numa_diag.hpp"
 #include "maya/kernels/glmd_graph.hpp"   // glm-dsa B15.6
 #include "maya/kernels/glmd_mmq_pad.hpp"   // glm-dsa B15.2
@@ -1573,6 +1574,19 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
+        if (const char* sv = getenv("MAYA_GLM_SIM_VRAM_GB"); sv != nullptr && sv[0] != '\0') {
+            const double gb = std::atof(sv);
+            if (gb > 0.0) {
+                const size_t used_b = total_b > free_b ? (total_b - free_b) : 0;
+                const size_t sim_tot = (size_t) (gb * 1073741824.0);
+                if (sim_tot < total_b) {
+                    total_b = sim_tot;
+                    free_b = sim_tot > used_b ? (sim_tot - used_b) : 0;
+                    std::fprintf(stderr, "glm fast: CUDA%d SIMULATED VRAM cap %.1f GB -> effective free %.2f GB\n",
+                                 dev_, gb, (double) free_b / 1073741824.0);
+                }
+            }
+        }
         {
             const double G = 1073741824.0, used = (double) (total_b - free_b);
             const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + F->scratch_bytes);
@@ -2342,6 +2356,19 @@ bool Glm5Model::fast_setup(std::string& err) {
                 const int64_t now = avail_ram_now();
                 if (now > 0)
                     budget = std::min<int64_t>(budget, std::max<int64_t>(0, now - unpinned - head_b / 2 - unseen_pf));
+            }
+        }
+        if (const char* sr = getenv("MAYA_GLM_SIM_RAM_GB"); sr != nullptr && sr[0] != '\0') {
+            const double gb = std::atof(sr);
+            if (gb > 0.0) {
+                const uint64_t sim_pin = maya::core::glmadapt::simulated_pin_budget_bytes(gb);
+                const uint64_t sim_head = (gb >= 64.0) ? (4ull << 30) : (2ull << 30);
+                const int64_t sim_budget = sim_pin > sim_head ? (int64_t) (sim_pin - sim_head) : 0;
+                if (sim_budget < budget) {
+                    std::fprintf(stderr, "glm fast: CUDA%d SIMULATED RAM cap %.1f GB -> pinned RAM budget %.2f GB (was %.2f GB)\n",
+                                 dev_, gb, (double) sim_budget / 1073741824.0, (double) budget / 1073741824.0);
+                    budget = sim_budget;
+                }
             }
         }
 #if defined(MAYA_USE_HIP) && defined(_WIN32)
@@ -8466,7 +8493,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         return v != nullptr ? std::atoi(v) : 0;
     }();
     const bool exl3_phase_ok = !Ly.exl3 || maya::kernels::exl3::moe_phase_supported(Ly.xl, {});
-    if (fork_ovl > 0 && exl3_phase_ok && F->ram_mirror && !pred && n_ah == 0 && !F->all_resident && !mtp_dec_) {
+    if (fork_ovl > 0 && exl3_phase_ok && F->ram_resident_warm && !pred && n_ah == 0 && !F->all_resident && !mtp_dec_) {
         if (!gf::mv(&j[0], 1, s)) { err = "glm fast: router"; return false; }
         if (F->prof_on) F->mark("router_mv");
         gf::MoeDev md = F->md;
@@ -8897,7 +8924,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     const bool dev_route_active = F->dev_route_on && fork_ovl_gl > 0 && F->ram_mirror && F->max_pf == 0 &&
                                   F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
                                   F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_;
-    const bool apf_active = (F->attn_pf_n > 0 || F->attn_pf_dsa_n > 0) && fork_ovl_gl > 0 && F->ram_mirror &&
+    const bool apf_active = (F->attn_pf_n > 0 || F->attn_pf_dsa_n > 0) && fork_ovl_gl > 0 && F->ram_resident_warm &&
                             F->max_pf == 0 && F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
                             F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ &&
                             F->apf_d != nullptr && F->apf_stage != nullptr;
@@ -9865,6 +9892,19 @@ void Glm5Model::pool_check(size_t floor_b, size_t slot_b, size_t all_b) {
         const size_t ded = win_dedicated_bytes(dev_);
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
+        if (const char* sv = getenv("MAYA_GLM_SIM_VRAM_GB"); sv != nullptr && sv[0] != '\0') {
+            const double gb = std::atof(sv);
+            if (gb > 0.0) {
+                const size_t used_b = total_b > free_b ? (total_b - free_b) : 0;
+                const size_t sim_tot = (size_t) (gb * 1073741824.0);
+                if (sim_tot < total_b) {
+                    total_b = sim_tot;
+                    free_b = sim_tot > used_b ? (sim_tot - used_b) : 0;
+                    std::fprintf(stderr, "glm fast: CUDA%d SIMULATED VRAM cap %.1f GB -> effective free %.2f GB\n",
+                                 dev_, gb, (double) free_b / 1073741824.0);
+                }
+            }
+        }
         const PoolBudget b = part_budget(free_b, total_b, floor_b, slot_b);
         const size_t used = total_b - free_b, limit = ded > b.reserve ? ded - b.reserve : 0;
         if (ded > 0 && ded < total_b && b.fixed == 0 && used + b.avail > limit) {
