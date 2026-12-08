@@ -2099,6 +2099,8 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                 upd(F->rtab_key((size_t) old), 0ull);
                 F->ram_of[(size_t) old] = -1;
                 F->left[(size_t) old] = 4;
+                // REV-1: expert evicted to disk in StandardOffload -> tier is no longer 100% RAM-resident!
+                F->ram_resident_warm = false;
                 ++F->diag_lend_evict;
             }
             // on the compute stream: the prompt's work behind it cannot overwrite the slot before the copy read it
@@ -2157,7 +2159,10 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                             return false;
                         upd(F->tab_key((size_t) vkey), 0ull);
                         F->slot_of[(size_t) vkey] = -1;
-                        if (!parked) F->left[(size_t) vkey] = 3;
+                        if (!parked) {
+                            F->left[(size_t) vkey] = 3;
+                            if (!F->ram_mirror) F->ram_resident_warm = false;
+                        }
                         upd(F->tab_key((size_t) key), (unsigned long long) P.slot_ptr(v));
                         F->slot_of[(size_t) key] = v;
                         P.key[(size_t) v] = P.key[(size_t) s];
@@ -2166,7 +2171,10 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                     } else {
                         upd(F->tab_key((size_t) key), 0ull);
                         F->slot_of[(size_t) key] = -1;
-                        if (!park(il, s, key)) F->left[(size_t) key] = 3;
+                        if (!park(il, s, key)) {
+                            F->left[(size_t) key] = 3;
+                            if (!F->ram_mirror) F->ram_resident_warm = false;
+                        }
                         if (!ok) return false;
                     }
                     ++dropped;

@@ -4948,8 +4948,9 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         const int lim = a.d.n_scratch < 16 ? a.d.n_scratch : 16;
                         int j = 0;
                         const int n_scr = a.scr_slots > 8 ? 16 : 8;
-                        while (j < n_scr && ((u >> j) & 1u)) ++j;
-                        if (j < n_scr) {
+                        const int scr_lim = lim < n_scr ? lim : n_scr;
+                        while (j < scr_lim && ((u >> j) & 1u)) ++j;
+                        if (j < scr_lim) {
                             *a.scr_used = u | (1u << j);
                             if (a.scr_eid != nullptr) a.scr_eid[j] = src != 0ull ? s_ids[i] : -1;
                             ptr = a.d.scratch[j];
@@ -10382,7 +10383,22 @@ __global__ void __launch_bounds__(256) moe_attn_pf_plan_only_kernel(const MAYA_G
 }
 
 void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
-    moe_attn_pf_fused_kernel<<<std::max(1, std::min(32, blocks)), 256, 0, s>>>(a);
+    // REV-3: multi-block spin barriers require all `grid` blocks to be co-resident on the GPU.
+    int grid = std::max(1, std::min(32, blocks));
+    static int max_res_fused[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+        if (max_res_fused[dev] == 0) {
+            int bpm = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpm, moe_attn_pf_fused_kernel, 256, 0) == cudaSuccess && bpm > 0)
+                max_res_fused[dev] = bpm * cached_dev_sm_count();
+            else
+                max_res_fused[dev] = -1;
+        }
+        if (max_res_fused[dev] > 0 && grid > max_res_fused[dev]) grid = max_res_fused[dev];
+        else if (max_res_fused[dev] < 0) grid = 1;
+    }
+    moe_attn_pf_fused_kernel<<<grid, 256, 0, s>>>(a);
     launch_check("moe_attn_pf_fused");
 }
 

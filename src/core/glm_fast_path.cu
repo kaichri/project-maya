@@ -1905,7 +1905,8 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (qsum > 0.0) {
                 const int cap = g.n_expert;
                 const int need = g.n_exp_used + gf::kSpares + k_extra;
-                const int fl = std::min(cap, std::max(need, 16));
+                // REV-4: cap floor to `per` so smaller GPUs (8-12 GB VRAM) cannot over-commit avail.
+                const int fl = std::min(cap, std::min(per, std::max(need, 16)));
                 size_t used = 0;
                 for (int il = l0_; il < lt_; ++il) {
                     if (!F->L[(size_t) il].moe) continue;
@@ -5777,6 +5778,16 @@ void Glm5Model::fast_destroy() {
                          F->helper.profiling() ? ", the helper's by its GPU events" : ": MAYA_GLM_PROF times the helper");
         F->helper.close();
     }
+    // REV-8b: drain all non-blocking streams & destroy captured graphs BEFORE freeing pinned/device buffers.
+    if (F->cs) cudaStreamSynchronize(F->cs);
+    if (F->copy) cudaStreamSynchronize(F->copy);
+    if (F->ps) cudaStreamSynchronize(F->ps);
+    if (F->kda_graphs.captures || F->kda_graphs.replays)
+        std::fprintf(stderr, "glm KDA graphs: %llu captures, %llu replays, %llu invalidations\n",
+                     (unsigned long long) F->kda_graphs.captures,
+                     (unsigned long long) F->kda_graphs.replays,
+                     (unsigned long long) F->kda_graphs.invalidations);
+    F->kda_graphs.clear();
     if (F->helper_owned_d) cudaFree(F->helper_owned_d);
     if (F->cpu_ans_h) cudaFreeHost(F->cpu_ans_h);
     if (F->cpu_seq_d) cudaFree(F->cpu_seq_d);
@@ -5897,12 +5908,8 @@ void Glm5Model::fast_destroy() {
     glmheat::forget(this);   // glm-dsa B15.8: this part's heat table
     if (F->cs) cudaStreamSynchronize(F->cs);
     if (F->copy) cudaStreamSynchronize(F->copy);
-    if (F->kda_graphs.captures || F->kda_graphs.replays)
-        std::fprintf(stderr, "glm KDA graphs: %llu captures, %llu replays, %llu invalidations\n",
-                     (unsigned long long) F->kda_graphs.captures,
-                     (unsigned long long) F->kda_graphs.replays,
-                     (unsigned long long) F->kda_graphs.invalidations);
-    F->kda_graphs.clear();   // before the graph's buffers and streams are freed
+    if (F->ps) cudaStreamSynchronize(F->ps);
+    F->kda_graphs.clear();   // already drained above; idempotent safety guard
     if (F->resident_copy_stream) {
         cudaStreamSynchronize(F->resident_copy_stream);
         cudaStreamDestroy(F->resident_copy_stream);
@@ -8420,7 +8427,9 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         return v != nullptr ? std::atoi(v) : 0;
     }();
     const bool exl3_phase_ok = !Ly.exl3 || maya::kernels::exl3::moe_phase_supported(Ly.xl, {});
-    if (fork_ovl > 0 && exl3_phase_ok && F->ram_resident_warm && !pred && n_ah == 0 && !F->all_resident && !mtp_dec_) {
+    const bool sh_apart_ok = Ly.exl3 || !glmdsa::shexp_down_apart(g.arch, Ly.sh_down.q != nullptr, Ly.sh_down.type);
+    if (fork_ovl > 0 && exl3_phase_ok && sh_apart_ok && F->ram_resident_warm && !pred && n_ah == 0 &&
+        !F->all_resident && !mtp_dec_ && !dflash_on_ && F->win.pipe_t < 0 && n_parts_ == 1) {
         if (!gf::mv(&j[0], 1, s)) { err = "glm fast: router"; return false; }
         if (F->prof_on) F->mark("router_mv");
         gf::MoeDev md = F->md;
@@ -8842,12 +8851,22 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         const char* v = getenv("MAYA_GLM_FORK_OVERLAP");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    const bool dev_route_active = F->dev_route_on && fork_ovl_gl > 0 && F->ram_mirror && F->max_pf == 0 &&
-                                  F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
-                                  F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_;
-    const bool apf_active = (F->attn_pf_n > 0 || F->attn_pf_dsa_n > 0) && fork_ovl_gl > 0 && F->ram_resident_warm &&
-                            F->max_pf == 0 && F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
-                            F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ &&
+    bool all_fork_phase_ok = true;
+    for (int il = l0_; il < lt_; ++il) {
+        const auto& Ly = F->L[(size_t) il];
+        if (!Ly.moe) continue;
+        if (Ly.exl3 && !maya::kernels::exl3::moe_phase_supported(Ly.xl, {})) { all_fork_phase_ok = false; break; }
+        if (!Ly.exl3 && glmdsa::shexp_down_apart(g.arch, Ly.sh_down.q != nullptr, Ly.sh_down.type)) { all_fork_phase_ok = false; break; }
+    }
+    const bool no_req_pf = glmknob::get(glmknob::PrefetchN, F->max_pf) == 0;
+    const bool dev_route_active = F->dev_route_on && fork_ovl_gl > 0 && all_fork_phase_ok && F->ram_mirror &&
+                                  no_req_pf && F->n_ahead == 0 && F->cpu_plan == 0ull && F->helper.device() < 0 &&
+                                  F->resident_copy_done == nullptr && !F->all_resident && !mtp_dec_ && !dflash_on_ &&
+                                  F->win.pipe_t < 0 && n_parts_ == 1;
+    const bool apf_active = (F->attn_pf_n > 0 || F->attn_pf_dsa_n > 0) && fork_ovl_gl > 0 && all_fork_phase_ok &&
+                            F->ram_resident_warm && no_req_pf && F->n_ahead == 0 && F->cpu_plan == 0ull &&
+                            F->helper.device() < 0 && F->resident_copy_done == nullptr && !F->all_resident &&
+                            !mtp_dec_ && !dflash_on_ && F->win.pipe_t < 0 && n_parts_ == 1 &&
                             F->apf_d != nullptr && F->apf_stage != nullptr;
     F->d2d_pending = false;
     const auto run_layer = [&](int il, bool in_seg_capture = false, int seg_dsa_bucket = -1) -> bool {
