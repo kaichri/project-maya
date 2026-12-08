@@ -472,13 +472,18 @@ inline void apply_policy_to_env(const OptimizationPolicy& p) {
     set_env_if_unset("MAYA_GLM_AHEAD", "0");
     set_env_if_unset("MAYA_GLM_NO_SPEC", "1");
     set_env_if_unset("MAYA_VRAM_LATE_MB", "0");
-    set_env_if_unset("MAYA_GLM_CPU_PLAN", "000000000");
+    if (p.soft_spare) {
+        // Soft-Spare promotes misses directly into live VRAM slots with 0 D2H; disable redundant background promoter
+        // and CPU lane only in FullMirror+SoftSpare mode. In StandardOffload/SsdOffload, keep background VRAM
+        // promotion and Maya's calibrated CPU lane active!
+        set_env_if_unset("MAYA_GLM_CPU_PLAN", "000000000");
+        set_env_if_unset("MAYA_GLM_PROMOTE_MIN", "4");
+        set_env_if_unset("MAYA_GLM_PROMOTE", "0");
+    }
 
     set_env_if_unset("MAYA_GLM_RAM_RESIDENT", p.ram_resident ? "1" : "0");
     set_env_if_unset("MAYA_GLM_RAM_BALANCED", p.ram_balanced ? "1" : "0");
     set_env_if_unset("MAYA_GLM_RAM_MIRROR", p.ram_mirror ? "1" : "0");
-    set_env_if_unset("MAYA_GLM_PROMOTE_MIN", "4");
-    set_env_if_unset("MAYA_GLM_PROMOTE", "0");
 
     set_env_if_unset("MAYA_GLM_DUAL_EMA", p.dual_ema ? "1" : "0");
     set_env_if_unset("MAYA_GLM_EMA_GFAST", "0.70");
