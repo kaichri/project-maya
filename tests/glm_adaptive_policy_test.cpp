@@ -90,8 +90,7 @@ int main() {
         auto p = build_policy(PolicyMode::Auto, hw, mm, b);
         CHECK(p.tier_mode == MemoryTierMode::StandardOffload, "128/32 Maya-M -> StandardOffload");
         CHECK(p.ram_resident && !p.ram_mirror && !p.soft_spare && !p.dev_route && !p.bnd_overlap, "128/32 no mirror-only");
-        CHECK(p.fork_overlap && p.split_fetch && p.attn_pf && p.defer_d2d, "128/32 decoupled overlap+apf enabled");
-        CHECK(p.dual_ema && p.ghost_win == 16 && p.dsa_graph, "128/32 cache+graph enabled");
+        CHECK(p.fork_overlap && p.split_fetch && !p.attn_pf && !p.dual_ema && p.dsa_graph, "128/32 honest decoupled overlap+graph");
     }
 
     // 3. 192 GB RAM / 32 GB VRAM on Maya-L -> FullMirror (192*0.82-4 = 153.4 GB >= 137.8 GB)
@@ -101,7 +100,7 @@ int main() {
         auto b = compute_resource_budget(hw160, ml);
         auto p = build_policy(PolicyMode::Auto, hw160, ml, b);
         CHECK(p.tier_mode == MemoryTierMode::StandardOffload, "160/32 Maya-L -> StandardOffload");
-        CHECK(!p.ram_mirror && p.ram_resident && p.fork_overlap && p.attn_pf, "160/32 Maya-L decoupled overlap");
+        CHECK(!p.ram_mirror && p.ram_resident && p.fork_overlap && !p.attn_pf, "160/32 Maya-L decoupled overlap without wasted APF");
     }
 
     // 4. 64 GB RAM / 16 GB VRAM & 32 GB RAM / 12 GB VRAM -> SsdOffload (no OOM, cache+graph still active)
@@ -111,9 +110,9 @@ int main() {
             auto b = compute_resource_budget(hw, mm);
             auto p = build_policy(PolicyMode::Auto, hw, mm, b);
             CHECK(p.tier_mode == MemoryTierMode::SsdOffload, "Small RAM -> SsdOffload");
-            CHECK(!p.ram_mirror && !p.ram_resident && !p.soft_spare && !p.fork_overlap && !p.attn_pf,
-                  "SsdOffload disables mirror/ram-resident/overlap");
-            CHECK(p.dual_ema && p.ghost_win == 16 && p.dsa_graph, "SsdOffload preserves Dual-EMA + Ghost + DSA graph");
+            CHECK(!p.ram_mirror && !p.ram_resident && !p.soft_spare && !p.fork_overlap && !p.attn_pf && !p.dual_ema,
+                  "SsdOffload disables mirror/ram-resident/overlap/mirror-only-ema");
+            CHECK(p.quota_builtin == "maya-m" && p.dsa_graph, "SsdOffload preserves Quotas + DSA graph");
             CHECK(!p.markov_cooc, "32 MiB L3 disables Markov/Co-Occ");
         }
     }

@@ -272,8 +272,12 @@ inline void apply_simulation_overrides(HardwareCapabilities& hw) {
             hw.simulated = true;
             hw.sim_vram_gb = gb;
             const uint64_t sim_v = (uint64_t) (gb * 1073741824.0);
+            const uint64_t used_v = hw.vram_total_bytes > hw.vram_free_bytes
+                                        ? (hw.vram_total_bytes - hw.vram_free_bytes)
+                                        : 0;
             hw.vram_total_bytes = std::min(hw.vram_total_bytes > 0 ? hw.vram_total_bytes : sim_v, sim_v);
-            hw.vram_free_bytes = std::min(hw.vram_free_bytes > 0 ? hw.vram_free_bytes : sim_v, sim_v);
+            const uint64_t sim_free = sim_v > used_v ? (sim_v - used_v) : 0;
+            hw.vram_free_bytes = std::min(hw.vram_free_bytes > 0 ? hw.vram_free_bytes : sim_free, sim_free);
         }
     }
     if (const char* v = std::getenv("MAYA_GLM_SIM_L3_MB"); v != nullptr && v[0] != '\0') {
@@ -375,44 +379,49 @@ inline OptimizationPolicy build_policy(PolicyMode mode,
         p.tier_reason = "effective_pin + vram_pool < total_experts (SSD offload active)";
     }
 
-    // 2. Cache scoring & quotas (beneficial across ALL memory tiers, including SSD offload)
-    p.dual_ema = true;
-    p.ghost_win = 16;
+    // 2. Per-layer quotas (beneficial across ALL memory tiers, including SSD offload)
     if (m.quant_class == QuantClass::MayaM || m.quant_class == QuantClass::Exl3_305) {
         p.quota_builtin = "maya-m";
     } else if (m.quant_class == QuantClass::MayaL || m.quant_class == QuantClass::Exl3_405) {
         p.quota_builtin = "maya-l";
     }
 
-    // 3. CPU L3 cache gate for Markov + Co-Occ (~28 MiB working set for 42 MoE layers)
-    constexpr uint64_t kMarkovMinL3 = 48ull << 20;
-    if (hw.cpu_l3_bytes >= kMarkovMinL3) {
-        p.markov_cooc = true;
-        p.markov_reason = "cpu_l3 >= 48 MiB";
-    } else {
-        p.markov_cooc = false;
-        p.markov_reason = "disabled: cpu_l3 < 48 MiB (avoids L3 thrashing)";
-    }
-
     const bool conservative = (mode == PolicyMode::Conservative);
 
-    // 4. Mirror-only features (Soft-Spare 0-D2H overwrite, DevRoute, Boundary-Overlap)
+    // 3. FullMirror-gated features (Dual-EMA, Ghost-Win, L3-gated Markov/Co-Occ, Soft-Spare, DevRoute, BndOvl, APF)
+    // REV-6: glm_fast_path.cu parses Dual-EMA/Markov/Co-Occ/Ghost only under F->ram_mirror, and gates APF on
+    // cpu_plan == 0 (which is only disabled in FullMirror+SoftSpare). Align policy strictly with runtime gates.
+    constexpr uint64_t kMarkovMinL3 = 48ull << 20;
     if (p.tier_mode == MemoryTierMode::FullMirror) {
+        p.dual_ema = true;
+        p.ghost_win = 16;
         p.soft_spare = true;
         p.soft_uncond = true;
+        if (hw.cpu_l3_bytes >= kMarkovMinL3) {
+            p.markov_cooc = true;
+            p.markov_reason = "cpu_l3 >= 48 MiB";
+        } else {
+            p.markov_cooc = false;
+            p.markov_reason = "disabled: cpu_l3 < 48 MiB (avoids L3 thrashing)";
+        }
         if (!conservative) {
             p.dev_route = true;
             p.bnd_overlap = true;
+            p.attn_pf = true;
+            p.defer_d2d = true;
         }
+    } else {
+        p.dual_ema = false;
+        p.ghost_win = 0;
+        p.markov_cooc = false;
+        p.markov_reason = "disabled: requires FullMirror";
     }
 
-    // 5. RAM-resident overlap features (decoupled from FullMirror: work in BOTH FullMirror & StandardOffload!)
+    // 4. RAM-resident overlap features (decoupled from FullMirror: work in BOTH FullMirror & StandardOffload!)
     if ((p.tier_mode == MemoryTierMode::FullMirror || p.tier_mode == MemoryTierMode::StandardOffload) &&
         !conservative) {
         p.fork_overlap = true;
         p.split_fetch = true;
-        p.attn_pf = true;
-        p.defer_d2d = true;
     }
 
     // 6. CUDA Graph features (SM 8.0+ / mla_rows_ok)
@@ -457,7 +466,8 @@ inline OptimizationPolicy build_policy(PolicyMode mode,
 }
 
 inline void set_env_if_unset(const char* k, const char* v) {
-    if (std::getenv(k) != nullptr) return;
+    const char* cur = std::getenv(k);
+    if (cur != nullptr && cur[0] != '\0') return;
 #ifdef _WIN32
     _putenv_s(k, v);
 #else
@@ -472,10 +482,11 @@ inline void apply_policy_to_env(const OptimizationPolicy& p) {
     set_env_if_unset("MAYA_GLM_AHEAD", "0");
     set_env_if_unset("MAYA_GLM_NO_SPEC", "1");
     set_env_if_unset("MAYA_VRAM_LATE_MB", "0");
-    if (p.soft_spare) {
+    const char* manual_mirror = std::getenv("MAYA_GLM_RAM_MIRROR");
+    const bool mirror_forced_off = (manual_mirror != nullptr && manual_mirror[0] != '\0' && std::atoi(manual_mirror) == 0);
+    if (p.soft_spare && !mirror_forced_off) {
         // Soft-Spare promotes misses directly into live VRAM slots with 0 D2H; disable redundant background promoter
-        // and CPU lane only in FullMirror+SoftSpare mode. In StandardOffload/SsdOffload, keep background VRAM
-        // promotion and Maya's calibrated CPU lane active!
+        // and CPU lane only in FullMirror+SoftSpare mode (and only if user didn't manually disable RAM_MIRROR).
         set_env_if_unset("MAYA_GLM_CPU_PLAN", "000000000");
         set_env_if_unset("MAYA_GLM_PROMOTE_MIN", "4");
         set_env_if_unset("MAYA_GLM_PROMOTE", "0");

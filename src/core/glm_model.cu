@@ -3252,7 +3252,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // 3c. Unified hardware-adaptive optimization policy (MAYA_GLM_POLICY=auto|performance|conservative|off
     //     or MAYA_GLM_AUTO_PROFILE=1). Computes real HardwareCapabilities + ModelCapabilities + ResourceBudget
     //     for both GGUF and EXL3 packs, with full manual env-var override priority.
-    if (getenv("MAYA_GLM_SLOW") == nullptr && n_parts_ == 1 &&
+    if (getenv("MAYA_GLM_SLOW") == nullptr && n_parts_ == 1 && g_.arch == GlmArch::Glm5Next &&
         adaptive_mode != maya::core::glmadapt::PolicyMode::Off) {
         using namespace maya::core::glmadapt;
         HardwareCapabilities hw;

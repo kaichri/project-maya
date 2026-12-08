@@ -105,10 +105,11 @@ namespace {
 // the RAM free now (MemAvailable and ZFS's reclaimable ARC; Windows: the smaller of free RAM and free commit), 0 when
 // unknown
 int64_t avail_ram_bytes() {
+    int64_t real_avail = 0;
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
-    return GlobalMemoryStatusEx(&ms) ? (int64_t) std::min(ms.ullAvailPhys, ms.ullAvailPageFile) : 0;
+    real_avail = GlobalMemoryStatusEx(&ms) ? (int64_t) std::min(ms.ullAvailPhys, ms.ullAvailPageFile) : 0;
 #else
     long long kb = 0;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
@@ -117,8 +118,16 @@ int64_t avail_ram_bytes() {
             if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
         std::fclose(f);
     }
-    return kb > 0 ? (int64_t) kb * 1024 + glmfast::zfs_arc_reclaimable() : 0;
+    real_avail = kb > 0 ? (int64_t) kb * 1024 + glmfast::zfs_arc_reclaimable() : 0;
 #endif
+    if (const char* sr = std::getenv("MAYA_GLM_SIM_RAM_GB"); sr != nullptr && sr[0] != '\0') {
+        const double gb = std::atof(sr);
+        if (gb > 0.0) {
+            const int64_t sim_avail = (int64_t) (gb * 1073741824.0 * 0.78);
+            if (real_avail <= 0 || sim_avail < real_avail) return sim_avail;
+        }
+    }
+    return real_avail;
 }
 
 // carves 256-byte-aligned buffers off a base; with base == nullptr it only measures
@@ -1425,6 +1434,17 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // the pool to come: `per` slots a layer over the tier layers, as fast_setup sizes it from the same free VRAM
     size_t dev_free = 0, dev_total = 0;
     cudaMemGetInfo(&dev_free, &dev_total);
+    if (const char* sv = std::getenv("MAYA_GLM_SIM_VRAM_GB"); sv != nullptr && sv[0] != '\0') {
+        const double gb = std::atof(sv);
+        if (gb > 0.0) {
+            const size_t used_b = dev_total > dev_free ? (dev_total - dev_free) : 0;
+            const size_t sim_tot = (size_t) (gb * 1073741824.0);
+            if (sim_tot < dev_total) {
+                dev_total = sim_tot;
+                dev_free = sim_tot > used_b ? (sim_tot - used_b) : 0;
+            }
+        }
+    }
     size_t blob_sum = 0, stride_sum = 0, stride_max = 0;
     for (int il = l0_; il < lt_; ++il) {
         const auto& Ly = F->L[(size_t) il];

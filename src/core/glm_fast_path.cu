@@ -9901,6 +9901,17 @@ void Glm5Model::pool_check(size_t floor_b, size_t slot_b, size_t all_b) {
 #endif
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
+    if (const char* sv = getenv("MAYA_GLM_SIM_VRAM_GB"); sv != nullptr && sv[0] != '\0') {
+        const double gb = std::atof(sv);
+        if (gb > 0.0) {
+            const size_t used_b = total_b > free_b ? (total_b - free_b) : 0;
+            const size_t sim_tot = (size_t) (gb * 1073741824.0);
+            if (sim_tot < total_b) {
+                total_b = sim_tot;
+                free_b = sim_tot > used_b ? (sim_tot - used_b) : 0;
+            }
+        }
+    }
     int zero_reads = 0;
     for (int attempt = 0; attempt < 6; ++attempt) {
         const PoolBudget b = part_budget(free_b, total_b, floor_b, slot_b);
