@@ -4375,7 +4375,7 @@ __device__ void topk_argmax(float* sel, int E, int k, int* out, float* s_bv, int
 // topk_argmax's picks (the largest first, ties to the lower id, a non-finite pick -1; the picks left at -inf in sel)
 // for E <= 512, by warp 0 alone: its 16 values a lane in registers and k rounds of a warp arg-max, no block barrier -
 // topk_argmax's k rounds of two barriers each were half of a 20 us route on an RTX 5060 Ti.  The block waits for it
-__device__ void topk_warp(float* sel, int E, int k, int* out) {
+__device__ void topk_warp(float* sel, int E, int k, int* out, float* out_scores = nullptr) {
     if (threadIdx.x < 32) {
         const int lane = threadIdx.x;
         float v[16];
@@ -4410,7 +4410,10 @@ __device__ void topk_warp(float* sel, int E, int k, int* out) {
                 for (int j = 0; j < 16; ++j)
                     if (lane + 32 * j == bi) v[j] = -INFINITY;
             }
-            if (lane == 0) out[r] = ok ? bi : -1;
+            if (lane == 0) {
+                out[r] = ok ? bi : -1;
+                if (out_scores != nullptr) out_scores[r] = ok ? bv : -INFINITY;
+            }
         }
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
@@ -6650,7 +6653,8 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
             }
         } else {
             const int tk_n = min(a.n_expert, a.k + 1);
-            topk_warp(s_sel, a.n_expert, tk_n, s_ids);
+            __shared__ float s_scores[16];
+            topk_warp(s_sel, a.n_expert, tk_n, s_ids, s_scores);
             __shared__ unsigned long long s_tab[8], s_rtab[8];
             if (tid < a.k && tid < 8) {
                 const int e = s_ids[tid];
@@ -6664,13 +6668,13 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
                 const int lim1 = min(a.k, a.pf_rank > 0 ? a.pf_rank : a.k);
                 const int lim2 = min(lim1, a.pf_rank2 > 0 ? a.pf_rank2 : lim1);
                 const int cap = min(a.max_pf, kAttnPfMax);
-                const int cut_id = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? s_ids[a.k] : s_ids[a.k - 1];
-                const float cut_sel = (cut_id >= 0 && cut_id < a.n_expert) ? s_sel[cut_id] : 0.0f;
+                const int cut_rank = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? a.k : (a.k - 1);
+                const float cut_sel = (cut_rank >= 0 && cut_rank < 16 && s_ids[cut_rank] >= 0) ? s_scores[cut_rank] : 0.0f;
                 for (int i = 0; i < lim1 && npf < cap; ++i) {
                     const int e = s_ids[i];
                     if (e < 0 || e >= a.n_expert) continue;
                     if (s_tab[i] == 0ull && s_rtab[i] != 0ull) {
-                        const float margin = s_sel[e] - cut_sel;
+                        const float margin = s_scores[i] - cut_sel;
                         if (npf == 0) {
                             if (margin < a.min_margin) continue;
                         } else {
@@ -10076,7 +10080,8 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
         return;
     }
     const int tk_n = min(a.n_expert, a.k + 1);
-    topk_warp(s_sel, a.n_expert, tk_n, s_ids);
+    __shared__ float s_scores[16];
+    topk_warp(s_sel, a.n_expert, tk_n, s_ids, s_scores);
     __shared__ unsigned long long s_tab[8], s_rtab[8];
     if (tid < a.k && tid < 8) {
         const int e = s_ids[tid];
@@ -10091,13 +10096,13 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
         const int lim1 = min(a.k, a.pf_rank > 0 ? a.pf_rank : a.k);
         const int lim2 = min(lim1, a.pf_rank2 > 0 ? a.pf_rank2 : lim1);
         const int cap = min(a.max_pf, kAttnPfMax);
-        const int cut_id = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? s_ids[a.k] : s_ids[a.k - 1];
-        const float cut_sel = (cut_id >= 0 && cut_id < a.n_expert) ? s_sel[cut_id] : 0.0f;
+        const int cut_rank = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? a.k : (a.k - 1);
+        const float cut_sel = (cut_rank >= 0 && cut_rank < 16 && s_ids[cut_rank] >= 0) ? s_scores[cut_rank] : 0.0f;
         for (int i = 0; i < lim1 && npf < cap; ++i) {
             const int e = s_ids[i];
             if (e < 0 || e >= a.n_expert) continue;
             if (s_tab[i] == 0ull && s_rtab[i] != 0ull) {
-                const float margin = s_sel[e] - cut_sel;
+                const float margin = s_scores[i] - cut_sel;
                 if (npf == 0) {
                     if (margin < a.min_margin) continue;
                     best_margin = margin;
@@ -10277,7 +10282,8 @@ __global__ void __launch_bounds__(256) moe_attn_pf_plan_only_kernel(const MAYA_G
         return;
     }
     const int tk_n = min(a.n_expert, a.k + 1);
-    topk_warp(s_sel, a.n_expert, tk_n, s_ids);
+    __shared__ float s_scores[16];
+    topk_warp(s_sel, a.n_expert, tk_n, s_ids, s_scores);
     __shared__ unsigned long long s_tab[8], s_rtab[8];
     if (tid < a.k && tid < 8) {
         const int e = s_ids[tid];
@@ -10292,13 +10298,13 @@ __global__ void __launch_bounds__(256) moe_attn_pf_plan_only_kernel(const MAYA_G
         const int lim1 = min(a.k, a.pf_rank > 0 ? a.pf_rank : a.k);
         const int lim2 = min(lim1, a.pf_rank2 > 0 ? a.pf_rank2 : lim1);
         const int cap = min(a.max_pf, kAttnPfMax);
-        const int cut_id = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? s_ids[a.k] : s_ids[a.k - 1];
-        const float cut_sel = (cut_id >= 0 && cut_id < a.n_expert) ? s_sel[cut_id] : 0.0f;
+        const int cut_rank = (tk_n > a.k && s_ids[a.k] >= 0 && s_ids[a.k] < a.n_expert) ? a.k : (a.k - 1);
+        const float cut_sel = (cut_rank >= 0 && cut_rank < 16 && s_ids[cut_rank] >= 0) ? s_scores[cut_rank] : 0.0f;
         for (int i = 0; i < lim1 && npf < cap; ++i) {
             const int e = s_ids[i];
             if (e < 0 || e >= a.n_expert) continue;
             if (s_tab[i] == 0ull && s_rtab[i] != 0ull) {
-                const float margin = s_sel[e] - cut_sel;
+                const float margin = s_scores[i] - cut_sel;
                 if (npf == 0) {
                     if (margin < a.min_margin) continue;
                     best_margin = margin;
