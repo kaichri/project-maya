@@ -24,10 +24,12 @@ public:
         int promote_min = -1;
         float miss_w = -1.0f;
         int miss_from = -1;
+        int dsa_bucket = -1;
         bool operator==(const Key& b) const {
             return cpu_plan == b.cpu_plan && residual == b.residual && other == b.other &&
                    all_resident == b.all_resident && pipe_t == b.pipe_t && abl == b.abl &&
-                   promote_min == b.promote_min && miss_w == b.miss_w && miss_from == b.miss_from;
+                   promote_min == b.promote_min && miss_w == b.miss_w && miss_from == b.miss_from &&
+                   dsa_bucket == b.dsa_bucket;
         }
     };
 
@@ -42,6 +44,7 @@ public:
         int promote_min = -1;
         float miss_w = -1.0f;
         int miss_from = -1;
+        int dsa_bucket = -1;
 
         bool operator<(const GraphId& b) const {
             if (layer != b.layer) return layer < b.layer;
@@ -53,6 +56,7 @@ public:
             if (promote_min != b.promote_min) return promote_min < b.promote_min;
             if (miss_w != b.miss_w) return miss_w < b.miss_w;
             if (miss_from != b.miss_from) return miss_from < b.miss_from;
+            if (dsa_bucket != b.dsa_bucket) return dsa_bucket < b.dsa_bucket;
             return all_resident < b.all_resident;
         }
     };
@@ -65,7 +69,7 @@ public:
                  const std::function<bool()>& body, bool& replayed, std::string& err) {
         replayed = false;
         const GraphId gid{layer, key.cpu_plan, key.residual, key.other, key.all_resident, key.pipe_t, key.abl,
-                          key.promote_min, key.miss_w, key.miss_from};
+                          key.promote_min, key.miss_w, key.miss_from, key.dsa_bucket};
         auto it = entries_.find(gid);
         if (it != entries_.end()) {
             if (!it->second.graph.launch(stream, err)) return false;

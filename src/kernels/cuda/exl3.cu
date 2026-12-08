@@ -1047,6 +1047,11 @@ struct KMoe {
     int k, n_embd, n_ff;
     float limit;
     const int* skip;     // set_skip's flag (nullptr: none)
+    const unsigned long long* fetch_src;
+    const unsigned int* phase2_mask;
+    const unsigned int* gu_hit_mask;
+    const unsigned long long* d2d_src;
+    int phase;           // 0: all, 1: resident only, 2: fetched only + ordered combine
 #if defined(MAYA_USE_HIP)
     float* xp;           // gS / dS > 1: the input splits' partial sums (xsplit, AMD)
     int gS, gkr, dS, dkr;   // gate / up and down: the input splits and their width (1, the whole input: none)
@@ -1165,7 +1170,12 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_gate_up_kernel(const KMoe a) {
 #else
     const int ei = blockIdx.y, g = blockIdx.x, r = blockIdx.z;
 #endif
-    const unsigned long long ptr = a.plan_ptr[ei];
+    if (a.phase != 0) {
+        const bool is_p2 = a.phase2_mask != nullptr ? (((*a.phase2_mask >> ei) & 1u) != 0u) : (a.fetch_src[ei] != 0ull);
+        if (is_p2 != (a.phase == 2)) return;
+    }
+    const unsigned long long ptr =
+        (a.gu_hit_mask != nullptr && ((*a.gu_hit_mask >> ei) & 1u) != 0u) ? a.d2d_src[ei] : a.plan_ptr[ei];
     if (ptr == 0ull) return;
     if (a.skip != nullptr && *a.skip) return;   // a skipped token (set_skip, as mv_kernel)
     const uint8_t* blob = blob_at(ptr);
@@ -1202,14 +1212,18 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
     const int warp = threadIdx.x >> 5;
     float* part = a.part + (size_t) ei * a.n_embd + g * kCols;
     if (a.skip != nullptr && *a.skip) return;   // a skipped token (set_skip, as mv_kernel)
+    const bool is_p2 = (a.phase != 0) &&
+                       (a.phase2_mask != nullptr ? (((*a.phase2_mask >> ei) & 1u) != 0u) : (a.fetch_src[ei] != 0ull));
+    if (a.phase == 1 && is_p2) return;
 #if defined(EXL3_SEP_DEV)
     const int sp = blockIdx.z;
     if (a.dS > 1 && ptr == 0ull) return;        // (moe_down_red_kernel writes its zeros)
 #endif
-    if (ptr != 0ull) {
-        const uint8_t* blob = blob_at(ptr);
-        Xin x;
-        x.f = a.h + (size_t) ei * a.n_ff;
+    if (a.phase != 2 || is_p2) {
+        if (ptr != 0ull) {
+            const uint8_t* blob = blob_at(ptr);
+            Xin x;
+            x.f = a.h + (size_t) ei * a.n_ff;
 #if defined(EXL3_SEP_DEV)
         block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, sp * a.dkr,
                                       min(a.n_ff, (sp + 1) * a.dkr), x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
@@ -1221,10 +1235,12 @@ __global__ void EXL3_BOUNDS(kMinBlocksX<K2>) moe_down_kernel(const KMoe a) {
         EXL3_DECODE_INLINE block_gemv<K2, cb, Xin, 0, 1>((const uint32_t*) (blob + a.tr[2]), a.n_embd / 16, g * 8, 0,
                                                          a.n_ff, x, (const uint16_t*) (blob + a.suh[2]), 1, sm);
 #endif
-        if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[2]) + g * kCols, part);
-    } else if (threadIdx.x < kCols) {
-        part[threadIdx.x] = 0.0f;
+            if (warp == 0) block_out(sm.out, (const uint16_t*) (blob + a.svh[2]) + g * kCols, part);
+        } else if (threadIdx.x < kCols) {
+            part[threadIdx.x] = 0.0f;
+        }
     }
+    if (a.phase == 1) return;
 #if defined(EXL3_SEP_DEV)
     return;   // (moe_combine_kernel)
 #endif
@@ -2485,6 +2501,7 @@ __device__ void hip_scalar_gemv(const uint32_t* __restrict__ tr, int ld, int tc0
 #pragma unroll
             for (int r = 0; r < R; ++r) wc[s][r] = wn[s][r];
     }
+    __syncthreads();   // sm.out aliases sm.xb: ensure every warp finished reading sm.xb
     const int o = warp * 16 + g;
     // the 4 lanes of one g hold parts of the same two outputs
 #pragma unroll
@@ -4006,6 +4023,11 @@ static bool moe_args(const MoeArgs& a, KMoe& m, cudaStream_t s) {
     m.n_ff = a.n_ff;
     m.limit = a.limit;
     m.skip = g_skip;
+    m.fetch_src = a.fetch_src;
+    m.phase2_mask = a.phase2_mask;
+    m.gu_hit_mask = a.gu_hit_mask;
+    m.d2d_src = a.d2d_src;
+    m.phase = a.phase;
 #if defined(MAYA_USE_HIP)
     return xsplit_set(a.k, a.n_embd, a.n_ff, sc->xp, m.xp, m.gS, m.gkr, m.dS, m.dkr);
 #else

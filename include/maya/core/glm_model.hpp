@@ -639,7 +639,7 @@ public:
     bool forward_fast(const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err);
     bool fast_token(int32_t token, std::string& err);
     bool fast_layers(int64_t p, bool hop_in, std::string& err);
-    bool fast_dsa(int il, int64_t p, std::string& err);     // one DSA mixer (x -> mixer)
+    bool fast_dsa(int il, int64_t p, std::string& err, bool graph_mode = false, int dsa_bucket = -1);     // one DSA mixer (x -> mixer)
     bool fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wait = true);   // one MoE FFN (x -> ffn)
     bool moe_defer_wait_ = false;                            // (fast_moe's cpu_wait = false: the caller waits)
     // ... its routed experts, once the router and the shared expert's gate / up have run: the token path's own
@@ -675,7 +675,7 @@ public:
     void fast_read_expert_x3(int il, int e, uint8_t* blob);   // a whole EXL3 expert in as few reads as it allows
     void fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[8]);   // LOOKAHEAD
     void fast_ahead_reader();
-    bool fast_boundary(std::string& err);                  // between tokens: apply finished promotions
+    bool fast_boundary(std::string& err, bool deferred = false); // between tokens: apply finished promotions
     // a route's host bookkeeping (counts, ticks, the slots its promotions and prefetches filled; F->mu held): at once,
     // or for a provisional route (gf::ProvLog) once its window's keep is out - fast_prov_resolve applies the pending
     // routes of the kept tokens and drops the others (wait: the keep may still be on its way from the main thread)

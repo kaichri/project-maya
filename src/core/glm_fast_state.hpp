@@ -35,6 +35,9 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <emmintrin.h>
+#endif
 
 namespace maya::core {
 namespace glmfast {
@@ -139,6 +142,8 @@ inline void argmax_nonfinite_note(int dev, const char* who) {
 inline void cpu_relax() {
 #if defined(__x86_64__) && !defined(_WIN32)
     asm volatile("pause" ::: "memory");
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
 #endif
 }
 
@@ -577,6 +582,10 @@ struct Glm5Model::FastState {
     cudaStream_t pfce_stream = nullptr;
     unsigned int* pf_flag_d = nullptr;
     unsigned int* pfce_seq_h = nullptr;   // [kRingSize] pinned: the value each route's flag copy writes
+    cudaStream_t resident_copy_stream = nullptr;
+    unsigned long long* resident_copy_done = nullptr;
+    unsigned long long* resident_copy_ticket = nullptr;
+    bool resident_copy_batch = false;
     std::atomic<uint64_t> pfce_copies{0}, pfce_lost{0};
     void* arena = nullptr;
     size_t arena_bytes = 0;
@@ -1138,7 +1147,81 @@ struct Glm5Model::FastState {
     bool timing = false;
     bool ram_resident = false;   // MAYA_GLM_RAM_RESIDENT=1 / --glm-ram-resident: the RAM tier holds EVERY expert
     bool ram_resident_warm = false;   // set only after warm check verifies every expert is in VRAM/RAM
+    bool ram_mirror = false;     // The pinned RAM copy survives VRAM admission and eviction.
                                  // VRAM does not, nothing ever drops to disk; the start fails if the tier is small
+    bool soft_spare = false;     // MAYA_GLM_SOFT_SPARE=1: 100% live VRAM slots + in-place soft-victim swap on GPU
+    bool dual_ema = false;       // MAYA_GLM_DUAL_EMA=1: host Dual-EMA heat admission/eviction
+    bool ema_rank_w = true;      // MAYA_GLM_EMA_RANK_W (default 1): router-rank weighted EMA updates
+    float ema_g_fast = 0.80f;    // fast decay factor per token
+    float ema_g_slow = 0.98f;    // slow decay factor per token
+    float ema_w_fast = 0.70f;    // fast component weight
+    float near_wf = 0.0f;        // MAYA_GLM_NEAR_WF: fast-EMA credit for near-miss ranks 8..23
+    float near_ws = 0.0f;        // MAYA_GLM_NEAR_WS: slow-EMA credit for near-miss ranks 8..23
+    int near_k = 16;             // MAYA_GLM_NEAR_K: number of near-miss ranks (0..16)
+    float markov_w = 0.0f;       // MAYA_GLM_MARKOV_W: online t-1 -> t transition prediction weight
+    float cooc_w = 0.0f;         // MAYA_GLM_COOC_W: online same-token co-occurrence prediction weight
+    float markov_decay = 0.96f;  // MAYA_GLM_MARKOV_DECAY: decay factor per active row
+    std::vector<float> ema_fast, ema_slow;   // [n_keys]
+    std::vector<float> markov_mat, cooc_mat; // [NL * NE * NE] flat L3-resident transition/co-occurrence matrices
+    std::vector<int> prev_route_ids, curr_route_ids; // [NL * 8]
+    std::vector<uint8_t> ema_routed;         // [n_layers] routed since last boundary
+    unsigned int* dheat_h = nullptr;         // pinned [n_keys] quantized Dual-EMA heat
+    gf::SoftVictim* soft_vic_h = nullptr;    // pinned [n_layers * kSoftVictims]
+    gf::SoftVictim* soft_vic_d = nullptr;    // device [n_layers * kSoftVictims]
+    bool dev_route_on = false;               // MAYA_GLM_DEV_ROUTE=1: zero-fence device route records
+    bool dev_route_pending = false;          // true when current token wrote dev_routes_d
+    gf::DevRouteRec* dev_routes_d = nullptr; // device [n_layers]
+    gf::DevRouteRec* dev_routes_h = nullptr; // pinned [n_layers]
+    std::vector<unsigned int> dev_route_last_seq; // [n_layers] last consumed seq per layer
+    // Self-layer attention-overlapped prefetch (MAYA_GLM_ATTN_PF_N=1..3)
+    int attn_pf_n = 0;                       // predicted misses prefetched during KDA Attention (0..kAttnPfMax)
+    int attn_pf_dsa_n = 0;                   // predicted misses prefetched during DSA Attention (0..kAttnPfMax)
+    int attn_pf_rank = 4;                    // only prefetch misses within top attn_pf_rank predicted experts (KDA)
+    int attn_pf_dsa_rank = 0;                // rank limit for DSA layers (0: same as attn_pf_rank)
+    int attn_pf_rank2 = 3;                   // rank limit for adaptive 2nd prefetch when max_pf >= 2
+    float attn_pf_margin = 0.0f;             // min score margin above 9th expert for 1st prefetch
+    float attn_pf_margin2 = 0.0f;            // min score margin above 9th expert for 2nd prefetch
+    int attn_pf_blocks = 16;                 // SM blocks for side-stream attention prefetch copy
+    bool attn_pf_rescale = true;             // rescale F->x by ffn_norm / attn_norm before router prediction
+    int attn_pf_fused = 0;                   // MAYA_GLM_ATTN_PF_FUSED=1: fused on F->ps; 2: 32-blk plan on s + barrier-free copy on F->ps
+    int attn_pf_hc = 0;                      // MAYA_GLM_ATTN_PF_HC=0/1/2: HC residual-stream aware prediction
+    bool attn_pf_diag = false;               // MAYA_GLM_ATTN_PF_DIAG=1: print per-layer accuracy at teardown
+    uint8_t* apf_stage = nullptr;            // device [max(attn_pf_n, attn_pf_dsa_n) * apf_stage_stride]
+    size_t apf_stage_stride = 0;
+    gf::AttnPfState* apf_d = nullptr;        // device AttnPfState
+    float* apf_x = nullptr;                  // device [n_embd] scratch copy of F->x for zero-wait DSA prefetch
+    float* apf_ratios = nullptr;             // device [n_layers * n_embd] precomputed ffn_norm / attn_norm
+    cudaEvent_t ev_pred2 = nullptr;          // fork event for attention prefetch
+    cudaEvent_t ev_x_done = nullptr;         // KDA-graph-internal event after attn_pred_router + plan on F->ps
+    cudaEvent_t ev_pf2 = nullptr;            // join event (reserved)
+    cudaEvent_t ev_d2d = nullptr;            // join event for deferred VRAM-to-VRAM promotion copy
+    cudaEvent_t ev_routes_done = nullptr;    // recorded after dev_routes_h D2H at end of fast_layers
+    cudaEvent_t ev_bnd_done = nullptr;       // recorded after deferred fast_boundary H2D on F->copy
+    bool bnd_overlap = false;                // MAYA_GLM_BND_OVERLAP=1: hide fast_boundary behind Dense L0..2
+    bool bnd_deferred = false;               // true when current token deferred fast_boundary past embed+L0..2
+    bool seg_graph = false;                  // MAYA_GLM_SEG_GRAPH=1: capture contiguous KDA/dense triplets in 1 graph
+    bool dsa_graph = false;                  // MAYA_GLM_DSA_GRAPH=1: capture DSA layers inside contiguous segment graph!
+    bool dsa_graph_warmed = false;           // true after first un-graphed token warms mla scratch/part/attributes
+    bool in_seg_capture = false;             // true while executing inside a multi-layer segment graph body
+    bool defer_d2d = false;                  // MAYA_GLM_DEFER_D2D=1: defer ev_d2d wait past hc_ffn + hc_attn
+    bool d2d_pending = false;                // runtime flag: F->ev_d2d recorded and not yet joined on s
+    uint64_t attn_pf_gu_mask = 0;            // bitmask of layers using Gate+Up-only APF
+    float attn_pf_gu_margin = 0.0f;          // dynamic margin threshold below which KDA APF downgrades to Gate+Up-only
+    int* dsa_meta_d = nullptr;               // device [4] = {pos, pool_done, n_sel, 0} for DSA graph capture
+    int* dsa_meta_h = nullptr;               // pinned host [4]
+    int ghost_win = 0;                       // MAYA_GLM_GHOST_WIN: eviction-age ghost boost window (0: off)
+    float ghost_bf = 0.6f;                   // ghost fast-EMA boost
+    float ghost_bs = 0.3f;                   // ghost slow-EMA boost
+    std::vector<uint64_t> evict_tok;         // [n_layers * n_expert] token index when expert was last evicted
+    uint64_t tok_step = 0;                   // monotonic token counter for ghost window
+    bool win_accept_only = true;             // MAYA_GLM_WIN_ACCEPT_ONLY: update Dual-EMA/Markov/Co-Occ only for kept window tokens
+    std::vector<int> win_route_ids;          // [NL * 16 * 8] buffered verify-window route ids
+    std::vector<unsigned int> win_route_fetch; // [NL * 16] buffered verify-window fetch masks
+    int win_route_T = 0;                     // number of tokens buffered from last verify window
+    int win_route_keep = 0;                  // number of accepted tokens committed by window_commit()
+    bool split_fetch = false;                // MAYA_GLM_SPLIT_FETCH=1: fetch gate+up first, overlap moe_gate_up(p2) with down fetch
+    bool soft_uncond = false;                // MAYA_GLM_SOFT_UNCOND=1: unconditional soft-victim admission
+    int apf_plan_blocks = 36;                // MAYA_GLM_APF_PLAN_BLOCKS: blocks for barrier-free moe_attn_pf_hc_plan (36/72/144)
     int ram_slack = 0;           // extra RAM-tier slots per MoE layer (MAYA_GLM_RAM_SLACK; default 16 resident)
     int read_chunks = 0;         // set_read_chunks: a disk read's pieces (0: MAYA_GLM_READ_CHUNKS, else 8)
     // ---- MAYA_GLM_PROF=1: a cudaEvent after every launch, the gaps summed per kernel name (debug only)
@@ -1192,6 +1275,7 @@ struct Glm5Model::FastState {
         if (helper_failed.load(std::memory_order_acquire)) { err = helper_error; return false; }
         const int e = route_error_h ? *route_error_h : 0;
         if (e == 0) return true;
+        if (e == -1) { err = "glm fast: resident copy-engine completion timed out"; return false; }
         const char* kind = (e % 4 == 1) ? "decode" : (e % 4 == 2) ? "predicted" : "lookahead";
         err = "glm router: layer " + std::to_string(e / 4) + " " + kind + " invalid expert ID or non-finite score";
         return false;
@@ -1254,6 +1338,13 @@ inline const int* kv_attend_cells(const Glm5Model::KvStream* K, int il, uint16_t
     if (!kv_streamed(K, il)) return cells;
     gf::glm_kv_resolve(K->map[(size_t) il], K->host[(size_t) il], (uint8_t*) lat, K->row_bytes, K->page, cells, n_sel,
                        slot_cells, s);
+    return slot_cells;
+}
+inline const int* kv_attend_cells_dev(const Glm5Model::KvStream* K, int il, uint16_t* lat, const int* cells,
+                                      int n_sel_max, const int* n_sel_dev, int* slot_cells, cudaStream_t s) {
+    if (!kv_streamed(K, il)) return cells;
+    gf::glm_kv_resolve_dev(K->map[(size_t) il], K->host[(size_t) il], (uint8_t*) lat, K->row_bytes, K->page, cells,
+                           n_sel_max, n_sel_dev, slot_cells, s);
     return slot_cells;
 }
 

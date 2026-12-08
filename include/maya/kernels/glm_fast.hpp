@@ -199,6 +199,7 @@ struct DsaPrepArgs {
     int idx_key = 128, kpool = 4;
     int ring = 1 << 30;   // the ik / ig caches hold positions modulo ring (a multiple of kpool)
     int p = 0;
+    const int* p_dev = nullptr;   // optional device pointer to current token position (for CUDA graph capture)
     float eps = 1e-5f;
 };
 void dsa_prep(const DsaPrepArgs& a, cudaStream_t s);
@@ -209,6 +210,8 @@ void dsa_prep_win(const DsaPrepArgs& a0, int T, size_t qrq_stride, cudaStream_t 
 /// applies anywhere); the scores are the same bits either way.
 void dsa_score(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int n_pools,
                float* score, cudaStream_t s, bool token = false);
+void dsa_score_dev(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads,
+                   int cap_pools, const int* n_pools_dev, float* score, cudaStream_t s);
 /// The stable top-k of the pools (ties by lower index) expanded to cells, then the tail cells.
 void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
                 cudaStream_t s);
@@ -217,6 +220,8 @@ void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_s
 /// before sm_80, HIP, another shape, no VRAM for its plan) - call the pair.
 bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int n_pools,
                  int kpool, int top_pools, int n_sel, int pos, float* score, int* cells, cudaStream_t s);
+void dsa_select_dev(const float* score, const int* meta_dev, int kpool, int top_pools_max, int select_tail,
+                    int* cells, cudaStream_t s);
 /// dsa_score of up to kMaxMvNt rows of different sequences (the batched rows) in one launch: row r's query, pools,
 /// weights, scores and pool count as dsa_score's arguments - each row's scores dsa_score's
 struct DsaScoreRows {
@@ -242,6 +247,7 @@ void dsa_select_rows(const DsaSelectRows& a, int n, int kpool, cudaStream_t s);
 bool dsa_select_all_on();
 void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaStream_t s);
 void dsa_select_all_win(int p0, int t_count, int kpool, int tail, int64_t cells_stride, int* cells, cudaStream_t s);
+void dsa_select_all_dev(const int* meta_dev, int kpool, int n_sel_max, int* cells, cudaStream_t s);
 /// Absorbed MLA for one token, per head: q_abs = wk_b_h . q_h, scores over the selected latents,
 /// softmax, ctx, out_h = wv_b_h . ctx; writes the q8_1 of the n_head * v_head output.
 /// lat_q8: the cache holds INT8 latent records (see lat8_rec_bytes), else FP16 rows of kv_lora.
@@ -254,7 +260,7 @@ struct MlaMarks {
 /// token: the decode's token path - only it takes the take-two split attention MAYA_GLM_MLA_ATTN2 names (as dsa_score).
 void mla(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, const uint16_t* lat, const int* cells, int n_sel,
          int n_head, int qk_nope, int kv_lora, int v_head, void* out_q8_1, cudaStream_t s, bool lat_q8 = false,
-         const MlaMarks* marks = nullptr, bool token = false);
+         const MlaMarks* marks = nullptr, bool token = false, const int* n_sel_dev = nullptr);
 /// The same absorbed MLA in three steps for a verify window (each step mla()'s arithmetic, bit for bit): the head-wise
 /// q_abs = wk_b . q of `ncol` tokens at once (q rows q_stride floats apart, q_abs rows qa_stride), one token's attention
 /// over its selected cells into ctx (n_head x kv_lora; false: not available here - use mla()), and the head-wise
@@ -300,16 +306,82 @@ void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq,
 // array (tab at [0, N), rtab at [N, 2N), spares at [2N, 2N + n_layers * kSpares)) so a single update
 // kernel applies the host's between-token edits.
 constexpr int kSpares = 3;
+constexpr int kSoftVictims = 8;
+/// A soft-spare candidate: stays live and hittable in `tab` until moe_route_kernel overwrites it in place.
+/// exp_id < 0 means a kFree slot (no eviction needed, score == 0).
+struct SoftVictim {
+    unsigned long long ptr;
+    int exp_id;
+    unsigned int score;
+};
+/// Compact device-resident route record (avoids 42x PCIe writes + 84x __threadfence_system() per token
+/// when ram_mirror + CPU_PLAN=000000000; copied in one ~5 KB D2H transfer alongside argmax).
+struct DevRouteRec {
+    unsigned int seq;
+    int layer;
+    unsigned int fetch_mask;
+    unsigned int promo_mask;
+    unsigned int skip_mask;
+    int ids[8];
+    unsigned long long promo_ptr[8];
+    uint16_t near_ids[16];
+};
+constexpr int kAttnPfMax = 3;
+/// Self-layer attention-overlapped prefetch state (device memory, single instance per GPU).
+struct AttnPfState {
+    int n;
+    int layer;
+    int ids[kAttnPfMax];
+    unsigned long long src[kAttnPfMax];
+    unsigned long long dst[kAttnPfMax];
+    unsigned int phase2_mask;
+    unsigned int gu_hit_mask;       // bit i = 1: expert i had Gate+Up prefetched in d2d_src[i], Down still fetched into plan_ptr[i]
+    int gu_only;                    // 1: current layer APF transferred only Gate+Up [0, gu_n16*16)
+    size_t gu_n16;                  // down_off / 16 when gu_only == 1
+    float hc_scale;                 // inv_rms scale written by barrier-free hc_x kernel for router kernel
+    unsigned long long d2d_src[8];
+    unsigned long long d2d_dst[8];
+    unsigned int dsa_req_seq;
+    unsigned int dsa_done_seq;
+    // Monotonic grid-barrier counters & double-buffered HC reduction scratch for fused persistent kernel
+    unsigned int bar_cnt;
+    unsigned int plan_gen;
+    unsigned int dsa_copy_cnt;
+    unsigned int hc_bar1;
+    unsigned int hc_gen1;
+    unsigned int hc_bar2;
+    unsigned int hc_gen2;
+    float hc_red[2][6];
+    float comb_copy[16];
+    unsigned long long stat_issued;
+    unsigned long long stat_hits;
+    unsigned long long stat_layers;
+    unsigned long long stat_top_hits;
+    unsigned long long stat_layer_issued[64];
+    unsigned long long stat_layer_hits[64];
+};
 /// The per-device routing state (device memory unless noted).
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
     const uint8_t* helper_owned = nullptr;      // optional GLM helper ownership, checked before primary admission
     int n_keys = 0;                            // N = n_layers * n_expert
-    unsigned long long* scratch = nullptr;     // [8] VRAM slots for fetched experts that could not be promoted
+    unsigned long long* scratch = nullptr;     // [n_scratch] (up to 32) VRAM slots for fetched experts that could not be promoted
+    int n_scratch = 8;                         // number of scratch slots allocated (1..32)
     unsigned long long* plan_ptr = nullptr;    // [8]
     float* plan_w = nullptr;                   // [8]
     int* plan_id = nullptr;                    // [8]
     unsigned long long* fetch_src = nullptr;   // [8] host-mapped source (0 = nothing to fetch for entry i)
+    int gate_phase = 0;    // 0: all experts; 1: resident only; 2: fetched only
+    int down_phase = 0;    // 0: all experts + combine; 1: resident -> down_part; 2: fetched + ordered combine
+    float* down_part = nullptr;        // [8 * n_embd] bit-exact per-expert down scratch for 2-phase overlap
+    bool direct_ram_weights = false;   // Scratch misses read mapped weights in the dot kernels.
+    bool ram_mirror = false;           // All experts stay pinned in RAM forever (enables zero-rollback direct-RAM overflow).
+    SoftVictim* soft_vic = nullptr;    // [n_layers * kSoftVictims] live soft-victim slots (nullptr: hard spares)
+    DevRouteRec* dev_routes = nullptr; // [n_layers] device route records when zero-fence mode is active
+    AttnPfState* apf = nullptr;        // self-layer attention-overlapped prefetch state (nullptr: off)
+    bool dual_ema = false;             // dcnt[] holds host-uploaded quantized Dual-EMA heat (scale 1024)
+    bool ema_rank_w = true;            // weight EMA increment by router rank 0..7
+    bool soft_uncond = false;          // admit misses into coldest soft-victim without score > victim gate
     unsigned long long* pf_src = nullptr;      // [8] the NEXT layer's predicted experts being prefetched: source,
     unsigned long long* pf_dst = nullptr;      // [8] ... their (claimed spare) slot,
     int* pf_n = nullptr;                       // ... and how many (the side-stream fetch kernel reads these)
@@ -342,6 +414,7 @@ struct MoeDev {
     // (1 moe_wait, 2 the CPU lane's answer, 3 a deferred CPU answer, 4 a rows step's CPU answer, 5 wait_fetch), [2] the
     // seq it waited for, [3] the seq it saw.  Only written when a wait times out (~25-60 s): the stall report reads it
     unsigned int* wait_diag = nullptr;
+    const unsigned long long* resident_copy_done = nullptr;  // experimental CUDA copy-engine completion
 };
 /// The widest residual the host-mapped routing structs below carry (glm5-next 4096, glm-dsa 6144).
 constexpr int kMaxEmbd = 8192;
@@ -388,7 +461,8 @@ struct MoeRequest {
     int win_rows;                // ... a batched rows step's group instead (MAYA_GLM_GROUP_EXPERTS): win the row,
     int pad_;                    //     win_n the rows; their CPU lanes merged on this part's own pool
                                  // pad_: a provisional route's (serial << 4) | t (ProvLog below; 0: not one)
-    float x[kMaxEmbd];           // the FFN input, written only when cpu_mask != 0
+    unsigned int resident_copy_mask;  // in this mode pf_ptr holds the fetch destinations, not a prefetch
+    alignas(8) float x[kMaxEmbd]; // the FFN input, written only when cpu_mask != 0
 };
 /// A ring sized from the model (fast_setup on HIP): each entry MoeRequest's fields + n_embd floats of x (rounded up to
 /// its alignment), as many entries as a decode round routes (every layer once + a verify window's drafts) as a power of
@@ -502,6 +576,11 @@ struct MoeWin {
     int T = 0, k = 0, n_embd = 0, n_ff = 0;
     float limit = 0.0f;
     size_t down_off = 0;
+    bool pre_grouped = false;
+    bool do_experts = true;
+    bool do_gu = true;
+    bool do_down = true;
+    bool do_combine = true;
 };
 constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
 /// par_group: the grouping with a thread an entry (moe_win_group's par), the same arrays
@@ -534,6 +613,57 @@ void moe_cpu_wait(const MoeDev& d, int n_embd, float* out, cudaStream_t s);
 void moe_cpu_wait_streams(const MoeDev& d, int n_embd, const float* post, float* R, int hc, cudaStream_t s);
 /// The side stream's copy of the prefetch list (pf_src -> pf_dst, pf_n entries of blob_bytes each).
 void moe_prefetch(const MoeDev& d, size_t blob_bytes, cudaStream_t s);
+/// Self-layer attention-overlapped prefetch: router prediction on attn_norm x (optionally rescaled by ffn_norm/attn_norm),
+/// missing-expert plan into staging slots, and async side-stream PCIe copy concurrent with Attention.
+void attn_pred_router(const void* router_w, int router_type, const float* x, const float* norm_ratio,
+                      int n_embd, int n_expert, float* logits_out, cudaStream_t s);
+void moe_attn_pf_plan(const float* logits, const float* bias, int n_expert, int k, int layer, const MoeDev& d,
+                      unsigned long long stage_base, size_t stage_stride, int max_pf, int pf_rank, bool is_dsa,
+                      cudaStream_t s);
+void moe_attn_pf_copy(const AttnPfState* apf, size_t blob_bytes, int blocks, cudaStream_t s);
+void moe_attn_pf_mark_done(AttnPfState* apf, cudaStream_t s);
+void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s);
+void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s);
+/// Fused persistent self-layer attention prefetch (optional HC pre-mix + router GEMV + confidence-gated plan + PCIe copy + DSA mark_done)
+/// eliminating the ~40 us SM-starvation launch gap between router and plan behind KDA mv_kernel_t.
+struct AttnPfFusedArgs {
+    const void* router_w = nullptr;
+    int router_type = 0;
+    const float* x = nullptr;          // input x (apf_x) when hc_mode == 0
+    const float* norm_ratio = nullptr; // precomputed ffn_norm/attn_norm when hc_mode == 0
+    float* x_buf = nullptr;            // scratch [n_embd] for HC-mixed x when hc_mode > 0
+    const float* R_old = nullptr;      // [4, n_embd] HC residual streams
+    const float* comb = nullptr;       // [16] 4x4 Sinkhorn mixing matrix (comb_copy)
+    const uint16_t* hc_ffn_fn = nullptr;
+    const float* hc_ffn_scale = nullptr;
+    const float* hc_ffn_base = nullptr;
+    const float* ffn_norm = nullptr;
+    float norm_eps = 1e-5f;
+    float hc_eps = 1e-6f;
+    int hc_mode = 0;                   // 0: rescaled x, 1: HC base pre_ffn @ comb @ Rc, 2: exact hc_ffn_fn on comb @ Rc
+    int n_embd = 0;
+    int n_expert = 0;
+    int k = 8;
+    int layer = 0;
+    float* logits_out = nullptr;
+    const float* bias = nullptr;
+    MoeDev d{};
+    unsigned long long stage_base = 0;
+    size_t stage_stride = 0;
+    size_t blob_bytes = 0;
+    size_t down_off = 0;               // byte offset of Down weights (Gate+Up = [0, down_off))
+    int max_pf = 1;
+    int pf_rank = 6;
+    int pf_rank2 = 3;
+    float min_margin = 0.0f;
+    float min_margin2 = 0.0f;
+    bool is_dsa = false;
+    bool force_gu_only = false;        // transfer only Gate+Up [0, down_off) for this layer
+    float gu_margin = 0.0f;            // if > 0 and !is_dsa and margin < gu_margin, downgrade to Gate+Up-only!
+};
+void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s);
+void moe_attn_pf_hc_plan(const AttnPfFusedArgs& a, int blocks, cudaStream_t s);
+void moe_attn_pf_hc_plan_nobar(const AttnPfFusedArgs& a, cudaStream_t s);
 /// MAYA_GLM_PF_CE: need = (this route prefetched anything) ? its seq : 0 - read after the route, on its stream
 void moe_pf_need(const MoeDev& d, unsigned int* need, cudaStream_t s);
 /// MAYA_GLM_PF_CE: hold the stream until flag reaches need (no-op for need 0; gives up after ~25 s)
@@ -542,9 +672,66 @@ void moe_pf_wait(const unsigned int* need, const unsigned int* flag, cudaStream_
 void moe_wait(const MoeDev& d, int n_embd, cudaStream_t s);
 /// Copies every planned expert with a fetch source from the RAM tier (host-mapped) into its VRAM slot.
 void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+/// Device-side telemetry for multi-token verify-window MoE routing (MAYA_GLM_WIN_STATS=1).
+struct MoeWinStats {
+    unsigned long long layers;
+    unsigned long long entries;
+    unsigned long long distinct_exp;
+    unsigned long long distinct_miss;
+    unsigned long long pcie_fetches;
+    unsigned long long promos;
+    unsigned long long scr_used_sum;
+    unsigned long long scr_peak;
+    unsigned long long scr_overflows;
+    unsigned long long res_hits;
+};
+/// Fused multi-token verify-window routing (all T tokens in one launch: parallel shared-expert swiglu+q8_1,
+/// window-global expert deduplication, Soft-Spare promotion with draft-pollution guard, conditional float4
+/// rq->x PCIe copy only when cpu_mask!=0, and one single __threadfence_system() before publishing all T seqs).
+struct MoeRouteWin {
+    const float* logits = nullptr;              // [t0+T][n_expert]
+    const float* bias = nullptr;                // [n_expert]
+    int n_expert = 0, k = 0;
+    float w_scale = 1.0f;
+    bool norm_w = true;
+    int layer = 0;
+    const float* x = nullptr;                   // [t0+T][n_embd]
+    int n_embd = 0;
+    MoeDev md;                                  // base device tables/ring/scratch/soft_vic/cpu_seq(t=0)
+    unsigned long long* mplan_ptr = nullptr;    // [t0+T][8]
+    float* mplan_w = nullptr;                   // [t0+T][8]
+    int* mplan_id = nullptr;                    // [t0+T][8]
+    unsigned long long* mfetch = nullptr;       // [t0+T][8]
+    int* mcpu_flag = nullptr;                   // [t0+T]
+    unsigned int* cpu_seq_w = nullptr;          // [t0+T]*16 (stride 16 uints per token)
+    const float* sh_gate = nullptr;             // [t0+T][n_ff_sh]
+    const float* sh_up = nullptr;               // [t0+T][n_ff_sh]
+    float sh_limit = 0.0f;
+    int n_ff_sh = 0;
+    void* sh_hq = nullptr;                      // [t0+T] * sh_hq_stride bytes
+    size_t sh_hq_stride = 0;
+    int skip_from = 8;
+    unsigned long long cpu_plan = 0;
+    int promote_min = 0;
+    unsigned int* scr_used = nullptr;
+    int* scr_eid = nullptr;
+    bool reset_scr = false;
+    int t0 = 0, T = 0;
+    int promo_max_t = 0;                        // max token offset ti eligible for VRAM promotion (0 = anchor only)
+    int promo_min_freq = 0;                     // optional min window frequency for draft promotion (0 = disabled)
+    MoeWinStats* win_stats = nullptr;           // optional device telemetry counters
+};
+void moe_route_win(const MoeRouteWin& a, cudaStream_t s);
+
 /// Batched window PCIe fetch: copies every non-zero fetch_src[i] -> plan_ptr[i] (0 <= i < n_ent) in one launch.
 void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
                    size_t blob_bytes, cudaStream_t s, int max_blocks = 0);
+/// Batched window component-wise PCIe fetch: copies byte range [off_bytes, end_bytes) for every non-zero fetch_src[i].
+void moe_fetch_win_range(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                         size_t off_bytes, size_t end_bytes, cudaStream_t s, int max_blocks = 0);
+void moe_fetch_range(const MoeDev& d, int k, size_t off_bytes, size_t end_bytes, cudaStream_t s);
+void moe_fetch_resident_grouped(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
+void moe_fetch_resident_copy_engine(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s);
 /// moe_wait then moe_fetch as ONE launch (the same effects; MAYA_GLM_SKIP_EMPTY's batched rows): a route with no
 /// disk miss and nothing to fetch costs one near-empty launch instead of two.
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s);
