@@ -6499,7 +6499,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
                     __threadfence();
                     *(volatile unsigned int*) &apf->hc_gen1 = target;
                 } else {
-                    while (*(volatile unsigned int*) &apf->hc_gen1 < target) {
+                    while ((int) (*(volatile unsigned int*) &apf->hc_gen1 - target) < 0) {
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                         __nanosleep(40);
 #endif
@@ -6559,7 +6559,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
                 __threadfence();
                 *(volatile unsigned int*) &apf->hc_gen2 = target;
             } else {
-                while (*(volatile unsigned int*) &apf->hc_gen2 < target) {
+                while ((int) (*(volatile unsigned int*) &apf->hc_gen2 - target) < 0) {
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                     __nanosleep(40);
 #endif
@@ -6699,7 +6699,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_fused_kernel(const MAYA_GRID_
         }
     } else {
         if (tid == 0) {
-            while (*(volatile unsigned int*) &apf->plan_gen < s_target) {
+            while ((int) (*(volatile unsigned int*) &apf->plan_gen - s_target) < 0) {
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                 __nanosleep(40);
 #endif
@@ -6750,16 +6750,22 @@ __global__ void moe_attn_pf_mark_done_kernel(AttnPfState* apf) {
     __threadfence();
 }
 
-__global__ void moe_attn_pf_wait_dsa_kernel(AttnPfState* apf) {
+__global__ void moe_attn_pf_wait_dsa_kernel(AttnPfState* apf, int* route_error, int* route_err_d) {
     const unsigned int req = *(volatile unsigned int*) &apf->dsa_req_seq;
     if (*(volatile unsigned int*) &apf->dsa_done_seq == req) return;
     const long long t0 = clock64();
-    while (*(volatile unsigned int*) &apf->dsa_done_seq != req && clock64() - t0 < (1ll << 29)) {
+    while (*(volatile unsigned int*) &apf->dsa_done_seq != req && clock64() - t0 < (1ll << 31)) {
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(100);
 #endif
     }
-    __threadfence();
+    if (*(volatile unsigned int*) &apf->dsa_done_seq != req) {
+        if (route_err_d != nullptr) *route_err_d = -1;
+        if (route_error != nullptr) *route_error = -1;
+        __threadfence_system();
+    } else {
+        __threadfence();
+    }
 }
 
 __global__ void __launch_bounds__(256) moe_attn_pf_d2d_kernel(const AttnPfState* apf, int k, size_t n16) {
@@ -6987,7 +6993,11 @@ __global__ void moe_fetch_copy_engine_kernel(MoeDev d, int k, size_t n16) {
                 value = *done;
             }
             if ((unsigned int) (value >> 32) == seq) fallback = (unsigned int) value == 2u;
-            else if (blockIdx.x == 0 && d.route_error != nullptr) *d.route_error = -1;
+            else if (blockIdx.x == 0) {
+                if (d.route_err_d != nullptr) *d.route_err_d = -1;
+                if (d.route_error != nullptr) *d.route_error = -1;
+                __threadfence_system();
+            }
         }
     }
     __syncthreads();
@@ -9850,13 +9860,28 @@ void moe_attn_pf_mark_done(AttnPfState* apf, cudaStream_t s) {
     launch_check("moe_attn_pf_mark_done");
 }
 
-void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s) {
-    moe_attn_pf_wait_dsa_kernel<<<1, 1, 0, s>>>(apf);
+void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s, int* route_error, int* route_err_d) {
+    moe_attn_pf_wait_dsa_kernel<<<1, 1, 0, s>>>(apf, route_error, route_err_d);
     launch_check("moe_attn_pf_wait_dsa");
 }
 
+static int cached_dev_sm_count() {
+    static int sms[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 32;
+    if (sms[dev] <= 0) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && v > 0)
+            sms[dev] = v;
+        else
+            sms[dev] = 32;
+    }
+    return sms[dev];
+}
+
 void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s) {
-    moe_attn_pf_d2d_kernel<<<170, 256, 0, s>>>(apf, k, (blob_bytes + 15) / 16);
+    const int blocks = std::max(1, cached_dev_sm_count());
+    moe_attn_pf_d2d_kernel<<<blocks, 256, 0, s>>>(apf, k, (blob_bytes + 15) / 16);
     launch_check("moe_attn_pf_d2d");
 }
 
@@ -9934,7 +9959,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
                     __threadfence();
                     *(volatile unsigned int*) &apf->hc_gen1 = target;
                 } else {
-                    while (*(volatile unsigned int*) &apf->hc_gen1 < target) {
+                    while ((int) (*(volatile unsigned int*) &apf->hc_gen1 - target) < 0) {
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                         __nanosleep(20);
 #endif
@@ -9992,7 +10017,7 @@ __global__ void __launch_bounds__(256) moe_attn_pf_hc_plan_kernel(const MAYA_GRI
                 __threadfence();
                 *(volatile unsigned int*) &apf->hc_gen2 = target;
             } else {
-                while (*(volatile unsigned int*) &apf->hc_gen2 < target) {
+                while ((int) (*(volatile unsigned int*) &apf->hc_gen2 - target) < 0) {
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                     __nanosleep(20);
 #endif
@@ -10253,7 +10278,18 @@ __global__ void __launch_bounds__(128) moe_attn_pf_router_kernel(const MAYA_GRID
                 s = warp_sum(s);
             }
         } else if (a.router_type == kTypeF32) {
-            s = row_dot_f32((const float*) a.router_w + (size_t) row * a.n_embd, px, a.n_embd, lane);
+            if (nr == nullptr) {
+                s = row_dot_f32((const float*) a.router_w + (size_t) row * a.n_embd, px, a.n_embd, lane);
+            } else {
+                const float4* r4 = (const float4*) ((const float*) a.router_w + (size_t) row * a.n_embd);
+                const float4* x4 = (const float4*) px;
+                const float4* nr4 = (const float4*) nr;
+                for (int k = lane; k < a.n_embd / 4; k += 32) {
+                    const float4 w = r4[k], xv = x4[k], rv = nr4[k];
+                    s += w.x * (xv.x * rv.x) + w.y * (xv.y * rv.y) + w.z * (xv.z * rv.z) + w.w * (xv.w * rv.w);
+                }
+                s = warp_sum(s);
+            }
         }
         if (lane == 0) a.logits_out[row] = s * logit_scale;
     }
@@ -10337,12 +10373,31 @@ void moe_attn_pf_fused(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
 }
 
 void moe_attn_pf_hc_plan(const AttnPfFusedArgs& a, int blocks, cudaStream_t s) {
-    if (blocks >= 144)
-        moe_attn_pf_hc_plan_kernel<<<144, 64, 0, s>>>(a);
-    else if (blocks >= 72)
-        moe_attn_pf_hc_plan_kernel<<<72, 128, 0, s>>>(a);
-    else
-        moe_attn_pf_hc_plan_kernel<<<std::max(1, std::min(64, blocks)), 256, 0, s>>>(a);
+    int grid = 0, tpb = 256;
+    if (blocks >= 144) { grid = 144; tpb = 64; }
+    else if (blocks >= 72) { grid = 72; tpb = 128; }
+    else { grid = std::max(1, std::min(64, blocks)); tpb = 256; }
+    // Multi-block spin barriers require all `grid` blocks to be simultaneously resident on the GPU.
+    // Query occupancy once per device/blockDim; fall back to the barrier-free 3-kernel path if unsafe.
+    static int max_res[16][3] = {};
+    int dev = 0;
+    const int idx = (tpb == 64) ? 0 : (tpb == 128 ? 1 : 2);
+    int limit = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+        if (max_res[dev][idx] == 0) {
+            int bpm = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpm, moe_attn_pf_hc_plan_kernel, tpb, 0) == cudaSuccess && bpm > 0)
+                max_res[dev][idx] = bpm * cached_dev_sm_count();
+            else
+                max_res[dev][idx] = -1;
+        }
+        limit = max_res[dev][idx];
+    }
+    if (limit <= 0 || grid > limit) {
+        moe_attn_pf_hc_plan_nobar(a, s);
+        return;
+    }
+    moe_attn_pf_hc_plan_kernel<<<grid, tpb, 0, s>>>(a);
     launch_check("moe_attn_pf_hc_plan");
 }
 

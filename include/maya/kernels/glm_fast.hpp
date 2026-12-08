@@ -622,7 +622,7 @@ void moe_attn_pf_plan(const float* logits, const float* bias, int n_expert, int 
                       cudaStream_t s);
 void moe_attn_pf_copy(const AttnPfState* apf, size_t blob_bytes, int blocks, cudaStream_t s);
 void moe_attn_pf_mark_done(AttnPfState* apf, cudaStream_t s);
-void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s);
+void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s, int* route_error = nullptr, int* route_err_d = nullptr);
 void moe_attn_pf_d2d(const AttnPfState* apf, int k, size_t blob_bytes, cudaStream_t s);
 /// Fused persistent self-layer attention prefetch (optional HC pre-mix + router GEMV + confidence-gated plan + PCIe copy + DSA mark_done)
 /// eliminating the ~40 us SM-starvation launch gap between router and plan behind KDA mv_kernel_t.

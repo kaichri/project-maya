@@ -8477,14 +8477,14 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
                 // Component-wise fetch: transfer Gate+Up [0, down_off) first so moe_gate_up(phase 2) overlaps with Down!
                 gf::moe_fetch_range(md, g.n_exp_used, 0, Ly.down_off, F->ps);
                 if (!Ly.recr && !dsa_in_graph && md.apf != nullptr && F->attn_pf_dsa_n > 0)
-                    gf::moe_attn_pf_wait_dsa(md.apf, F->ps);
+                    gf::moe_attn_pf_wait_dsa(md.apf, F->ps, md.route_error, md.route_err_d);
                 cudaEventRecord(F->ev_pf2, F->ps);
                 gf::moe_fetch_range(md, g.n_exp_used, Ly.down_off, Ly.blob, F->ps);
                 cudaEventRecord(F->ev_pf, F->ps);
             } else {
                 gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ps);
                 if (!Ly.recr && !dsa_in_graph && md.apf != nullptr && F->attn_pf_dsa_n > 0)
-                    gf::moe_attn_pf_wait_dsa(md.apf, F->ps);
+                    gf::moe_attn_pf_wait_dsa(md.apf, F->ps, md.route_error, md.route_err_d);
                 cudaEventRecord(F->ev_pf, F->ps);
             }
             if (md.apf != nullptr) {
