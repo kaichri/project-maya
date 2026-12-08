@@ -8463,6 +8463,10 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
         const bool use_dev_route = F->dev_route_on && !lane && md.resident_copy_done == nullptr && !dflash_on_;
         if (use_dev_route) md.dev_routes = F->dev_routes_d;
+        if (F->d2d_pending) {
+            cudaStreamWaitEvent(s, F->ev_d2d, 0);
+            F->d2d_pending = false;
+        }
         fast_moe_route(il, {F->x, F->xq, F->rlog, nullptr, nullptr, F->ffn}, md, nullptr, false, 0, ah_bias, lane);
         if (F->prof_on) F->mark("moe_route");
         if (!use_dev_route) ++F->expected;

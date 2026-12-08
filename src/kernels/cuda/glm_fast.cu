@@ -5007,6 +5007,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 gm_sc[q + 1] = ks;
             }
             bool sv_used[kSoftVictims] = {};
+            int scr_next = 0;
             for (int m = 0; m < n_gm; ++m) {
                 const int i = gm_idx[m];
                 const unsigned int sc = gm_sc[m];
@@ -5040,7 +5041,23 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                     promo |= 1u << i;
                     s_pp[i] = ptr;
                 } else {
-                    ptr = a.d.scratch[i];
+                    if (a.d.n_scratch < a.k) {
+                        if (scr_next < a.d.n_scratch) {
+                            ptr = a.d.scratch[scr_next++];
+                        } else if (s_fsrc[i] != 0ull) {
+                            // Zero-copy fallback from pinned host RAM: prevents scratch[0] aliasing!
+                            ptr = s_fsrc[i];
+                            s_fsrc[i] = 0ull;
+                            fetch &= ~(1u << i);
+                        } else {
+                            ptr = a.d.scratch[0];
+                            if (a.d.route_err_d != nullptr) *a.d.route_err_d = -1;
+                            if (a.d.route_error != nullptr) *a.d.route_error = -1;
+                            __threadfence_system();
+                        }
+                    } else {
+                        ptr = a.d.scratch[i];
+                    }
                 }
                 s_plan[i] = ptr;
             }
