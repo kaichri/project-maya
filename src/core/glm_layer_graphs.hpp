@@ -4,6 +4,7 @@
 #include "maya/core/graph.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <string>
@@ -73,6 +74,7 @@ public:
         auto it = entries_.find(gid);
         if (it != entries_.end()) {
             if (!it->second.graph.launch(stream, err)) return false;
+            it->second.last_use = ++use_seq_;
             expected += requests;
             replayed = true;
             ++replays;
@@ -111,20 +113,59 @@ public:
             expected = before;
             return false;
         }
-        entries_.emplace(gid, std::move(entry));
+        entry.last_use = ++use_seq_;
+        auto inserted = entries_.emplace(gid, std::move(entry)).first;
         ++captures;
+        // Bounded LRU eviction per layer id (prevents unbounded CUDA graph accumulation as dsa_bucket grows).
+        const size_t limit = max_entries_for_layer(layer);
+        if (limit > 0) {
+            size_t count = 0;
+            auto oldest = entries_.end();
+            for (auto iter = entries_.begin(); iter != entries_.end(); ++iter) {
+                if (iter->first.layer != layer) continue;
+                ++count;
+                if (iter == inserted) continue;
+                if (oldest == entries_.end() || iter->second.last_use < oldest->second.last_use)
+                    oldest = iter;
+            }
+            if (count > limit && oldest != entries_.end()) {
+                // Ensure the evicted executable graph is no longer in flight before destruction.
+                cudaStreamSynchronize(stream);
+                entries_.erase(oldest);
+                ++evictions;
+            }
+        }
         return true;
     }
 
     void clear() { entries_.clear(); }
-    uint64_t captures = 0, replays = 0, invalidations = 0;
+    size_t size() const { return entries_.size(); }
+    void set_max_per_layer(size_t seg_max, size_t single_max) {
+        max_per_layer_seg_ = seg_max;
+        max_per_layer_single_ = single_max;
+    }
+    uint64_t captures = 0, replays = 0, invalidations = 0, evictions = 0;
     bool capture_failed = false;   // set by a failed capture (see enqueue); the caller clears it
 
 private:
+    size_t max_entries_for_layer(int layer) const {
+        if (max_per_layer_seg_ > 0 || max_per_layer_single_ > 0)
+            return layer >= 200 ? max_per_layer_seg_ : max_per_layer_single_;
+        static const int env_cap = [] {
+            const char* v = std::getenv("MAYA_GLM_GRAPH_CACHE_MAX");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (env_cap > 0) return (size_t) env_cap;
+        return layer >= 200 ? 4u : 8u;
+    }
     struct Entry {
         Key key;
         CapturedGraph graph;
+        uint64_t last_use = 0;
     };
+    size_t max_per_layer_seg_ = 0;
+    size_t max_per_layer_single_ = 0;
+    uint64_t use_seq_ = 0;
     std::map<GraphId, Entry> entries_;
 };
 

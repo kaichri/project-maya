@@ -1386,7 +1386,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         if (const char* sg = getenv("MAYA_GLM_SEG_GRAPH"))
             F->seg_graph = std::atoi(sg) != 0;
         if (const char* dg = getenv("MAYA_GLM_DSA_GRAPH"))
-            F->dsa_graph = std::atoi(dg) != 0;
+            F->dsa_graph = (std::atoi(dg) != 0) && gf::mla_rows_ok(g.kv_lora);
         if (const char* dd = getenv("MAYA_GLM_DEFER_D2D"))
             F->defer_d2d = std::atoi(dd) != 0;
         if (const char* gm = getenv("MAYA_GLM_ATTN_PF_GU_MASK"))
@@ -9237,7 +9237,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             return cap_d_ != nullptr && j < (int) cap_k_.size() && cap_k_[(size_t) j] >= 0;
         };
         // MAYA_GLM_SEG_GRAPH=1 (+ MAYA_GLM_DSA_GRAPH=1): capture contiguous Dense triplet + ENTIRE 42-layer MoE trunk (KDA+DSA) in 2 graphs!
-        const bool can_dsa_seg = F->dsa_graph && F->dsa_graph_warmed && F->dsa_meta_d != nullptr && g.arch != GlmArch::GlmDsa && il >= g.dense_lead;
+        const bool can_dsa_seg = F->dsa_graph && F->dsa_graph_warmed && F->dsa_meta_d != nullptr &&
+                                 gf::mla_rows_ok(g.kv_lora) && g.arch != GlmArch::GlmDsa && il >= g.dense_lead;
         if (F->seg_graph && graphs && !is_cap_layer(il) && (Ly.recr || can_dsa_seg) && !dumps && F->win.pipe_t < 0 && !F->spec_gate && !defer) {
             int il1 = il + 1;
             const bool is_dense_seg = (il < g.dense_lead);
@@ -9297,6 +9298,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (replayed) {
                     if (il == l0_) std::swap(Rc, Ro);
                     if (has_dev_moe) F->dev_route_pending = true;
+                    const auto& Llast = F->L[(size_t) (il1 - 1)];
+                    if (Llast.moe) pf_pending = (F->max_pf > 0 && il1 < l1_ && F->L[(size_t) il1].moe);
                 }
                 il = il1 - 1;
                 continue;
