@@ -5765,7 +5765,10 @@ void Glm5Model::fast_destroy() {
         gf::AttnPfState st{};
         if (cudaMemcpy(&st, F->apf_d, sizeof(st), cudaMemcpyDeviceToHost) == cudaSuccess && st.stat_layers > 0) {
             const double acc = st.stat_issued > 0 ? 100.0 * (double) st.stat_hits / (double) st.stat_issued : 0.0;
-            const double toks = std::max(1.0, (double) st.stat_layers / 42.0);
+            int n_moe_layers = 0;
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe) ++n_moe_layers;
+            const double toks = std::max(1.0, (double) st.stat_layers / (double) std::max(1, n_moe_layers));
             std::fprintf(stderr, "glm attn-prefetch CUDA%d: layers %llu, issued %llu (%.2f/tok), hits %llu (%.2f/tok, %.1f%% accuracy)\n",
                          dev_, (unsigned long long) st.stat_layers, (unsigned long long) st.stat_issued,
                          (double) st.stat_issued / toks, (unsigned long long) st.stat_hits,
@@ -7264,10 +7267,12 @@ bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
     // a committed window's provisional routes still pending (the service thread applies them at the next route): now,
     // so the tier moves below see the kept tokens' counts at every boundary alike
     if (!F->prov_pend.empty()) fast_prov_resolve(true);
+    bool tok_stepped = false;
     // Zero-fence device route accounting (copied alongside argmax in fast_token, or copied now if pending)
     if (F->dev_route_on && F->dev_route_pending) {
         F->dev_route_pending = false;
         ++F->tok_step;
+        tok_stepped = true;
         const int K = g.n_exp_used;
         for (int il = l0_; il < lt_; ++il) {
             if (!F->L[(size_t) il].moe) continue;
@@ -7903,6 +7908,14 @@ bool Glm5Model::fast_boundary(std::string& err, bool deferred) {
             const bool do_cooc = F->cooc_w > 0.0f && !F->cooc_mat.empty();
             const float mw = F->markov_w, cw = F->cooc_w, md = F->markov_decay;
             const int K = std::min(8, g.n_exp_used);
+            // BUG-7 fix: ensure tok_step advances on non-dev_route tokens so ghost_win stays active when DEV_ROUTE=0.
+            if (!tok_stepped && !(F->win_accept_only && F->win_route_T > 0 && !F->win_route_ids.empty())) {
+                bool any_routed = false;
+                for (int il = l0_; il < lt_; ++il) {
+                    if (F->L[(size_t) il].moe && F->ema_routed[(size_t) il]) { any_routed = true; break; }
+                }
+                if (any_routed) ++F->tok_step;
+            }
             // Replay buffered verify-window routes ONLY for accepted tokens [0 .. nk-1] (zero draft pollution!).
             if (F->win_accept_only && F->win_route_T > 0 && !F->win_route_ids.empty()) {
                 const int nk = std::max(1, std::min(F->win_route_T, F->win_route_keep > 0 ? F->win_route_keep : F->win_route_T));
@@ -8452,7 +8465,8 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         const char* v = getenv("MAYA_GLM_FORK_OVERLAP");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    if (fork_ovl > 0 && F->ram_mirror && !pred && n_ah == 0 && !F->all_resident && !mtp_dec_) {
+    const bool exl3_phase_ok = !Ly.exl3 || maya::kernels::exl3::moe_phase_supported(Ly.xl, {});
+    if (fork_ovl > 0 && exl3_phase_ok && F->ram_mirror && !pred && n_ah == 0 && !F->all_resident && !mtp_dec_) {
         if (!gf::mv(&j[0], 1, s)) { err = "glm fast: router"; return false; }
         if (F->prof_on) F->mark("router_mv");
         gf::MoeDev md = F->md;

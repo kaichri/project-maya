@@ -137,6 +137,7 @@ struct MoeArgs {
     const unsigned long long* d2d_src = nullptr;
     int phase = 0;
 };
+bool moe_phase_supported(const ExpertLayout& lay, const MixedLayouts& mix);
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 

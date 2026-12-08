@@ -4061,6 +4061,19 @@ static bool mixed_ok(const MixedLayouts& mx, const char* what) {
     return ok;
 }
 
+bool moe_phase_supported(const ExpertLayout& lay, const MixedLayouts& mix) {
+#if defined(MAYA_USE_HIP)
+    (void) lay;
+    (void) mix;
+    return false;
+#else
+    if (mix.n > 0) return false;
+    if (use_legacy()) return false;
+    if (lay.k2[0] != lay.k2[1]) return false;
+    return true;
+#endif
+}
+
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     if (a.mix.n > 0) {   // (a mixed layer: the same arithmetic on every GPU, no legacy kernels)
         KMoe m;

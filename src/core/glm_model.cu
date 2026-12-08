@@ -3268,7 +3268,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                                      "gu_margin=0.04, builtin quotas)\n",
                              dev_, (unsigned long long) auto_blob_max, auto_gu7, auto_d7);
             }
-        } else {
+        } else if (auto_n_moe > 0) {
             std::fprintf(stderr, "glm auto-profile: CUDA%d unrecognized pack (n_moe=%d, n_exp=%d, blob_max=%llu) "
                                  "-> keeping explicit/default flags\n",
                          dev_, auto_n_moe, g_.n_expert, (unsigned long long) auto_blob_max);

@@ -6767,7 +6767,7 @@ __global__ void moe_attn_pf_mark_done_kernel(AttnPfState* apf) {
     __threadfence();
 }
 
-__global__ void moe_attn_pf_wait_dsa_kernel(AttnPfState* apf, int* route_error, int* route_err_d) {
+__global__ void moe_attn_pf_wait_dsa_kernel(AttnPfState* apf, volatile int* route_error, int* route_err_d) {
     const unsigned int req = *(volatile unsigned int*) &apf->dsa_req_seq;
     if (*(volatile unsigned int*) &apf->dsa_done_seq == req) return;
     const long long t0 = clock64();
@@ -9877,7 +9877,7 @@ void moe_attn_pf_mark_done(AttnPfState* apf, cudaStream_t s) {
     launch_check("moe_attn_pf_mark_done");
 }
 
-void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s, int* route_error, int* route_err_d) {
+void moe_attn_pf_wait_dsa(AttnPfState* apf, cudaStream_t s, volatile int* route_error, int* route_err_d) {
     moe_attn_pf_wait_dsa_kernel<<<1, 1, 0, s>>>(apf, route_error, route_err_d);
     launch_check("moe_attn_pf_wait_dsa");
 }
