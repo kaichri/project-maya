@@ -5512,10 +5512,11 @@ void Glm5Model::fast_destroy() {
     if (F->cs) cudaStreamSynchronize(F->cs);
     if (F->copy) cudaStreamSynchronize(F->copy);
     if (F->kda_graphs.captures || F->kda_graphs.replays)
-        std::fprintf(stderr, "glm KDA graphs: %llu captures, %llu replays, %llu invalidations\n",
+        std::fprintf(stderr, "glm KDA graphs: %llu captures, %llu replays, %llu invalidations, %llu evictions\n",
                      (unsigned long long) F->kda_graphs.captures,
                      (unsigned long long) F->kda_graphs.replays,
-                     (unsigned long long) F->kda_graphs.invalidations);
+                     (unsigned long long) F->kda_graphs.invalidations,
+                     (unsigned long long) F->kda_graphs.evictions);
     F->kda_graphs.clear();   // before the graph's buffers and streams are freed
     for (auto& R : F->rc)
         if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n * R.stride);
