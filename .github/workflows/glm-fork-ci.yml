@@ -46,6 +46,6 @@ jobs:
           "$RUNNER_TEMP/glm_numa_diag_test"
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
           "$RUNNER_TEMP/glm_verify_commit_test"
-      - name: Targeted GLM Python tests
+      - name: Targeted GLM & portability Python tests
         run: |
-          "$RUNNER_TEMP/venv/bin/python" -m unittest tools.test_tokenizer_glm -v
+          "$RUNNER_TEMP/venv/bin/python" -m unittest tools.test_tokenizer_glm tools.test_intel_src_pass tools.test_port_portability -v
