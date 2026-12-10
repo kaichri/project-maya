@@ -1,8 +1,15 @@
 <p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
 
-> **Optimized GLM Fork (`kaichri/project-maya` — branch `glm-optimized`)**  
-> This fork tracks official [Project Maya (`mw00/project-maya`)](https://github.com/mw00/project-maya) (currently based on `v1.2.9`) and adds a qualified, opt-in optimization stack focused on **GLM-5.3-Flash** inference (Full RAM Mirror, Soft-Spare & Dual-EMA, Fork-Overlap & Split-Fetch, Attention-Prefetch, CUDA Graph optimizations, `BoundedGraphCache` lifecycle hardening, and hardware-adaptive resource management). Other model architectures remain aligned with official upstream unless shared components are involved.  
-> See **[docs/GLM_FORK.md](docs/GLM_FORK.md)** (features, validated benchmarks, hardware tiers, configuration), **[docs/FORK_MAINTENANCE.md](docs/FORK_MAINTENANCE.md)** (upstream integration, CI & hardened testing), and **[docs/releases/v1.2.9-glm-opt.1.md](docs/releases/v1.2.9-glm-opt.1.md)** (release notes). All original upstream documentation, authors, and licenses ([LICENSE](LICENSE), [LICENSES.md](LICENSES.md)) are preserved below.
+> **Optimized GLM Fork (`kaichri/project-maya` — branch `glm-optimized`, release `v1.2.11-glm-opt.1`)**  
+> Maintained on top of official **[Project Maya (`mw00/project-maya`)](https://github.com/mw00/project-maya) `v1.2.11`**, adding an opt-in, qualified optimization stack for **GLM-5.3-Flash** inference:
+> - **~47% measured decode speedup** over stock in historical 8K/256 ablation benchmarks (`28.74 → 42.28 tok/s`)
+> - **Up to 44.19 tok/s native decode** on a single RTX 5090 (qualified RC2 8K/512; verified at `44.5–45.8 tok/s` on `v1.2.11` Maya-M)
+> - **Adaptive RAM/VRAM management** (`MAYA_GLM_POLICY=auto`) with automatic fallback tiers (`FullMirror` → `StandardOffload` → `SsdOffload`)
+> - **Hardened CUDA Graph stability** (`BoundedGraphCache` LRU eviction with stream drain, hybrid defaults `8/4`, Compute Sanitizer clean)
+> - **Four qualified GLM quantizations** (`Maya-M`, `Maya-L`, `EXL3 3.05`, `EXL3 4.05` — all `GO`) and **long-context validated up to 128K**
+>
+> *Scope & hardware note:* Other model architectures remain aligned with official upstream unless shared components are affected. End-to-end benchmarks were measured on an RTX 5090 (32 GB) / Ryzen 7 9800X3D / 256 GB DDR5 / Windows 11 system; smaller RAM/VRAM tiers were validated via budget simulation (no unverified throughput claims for mainstream hardware).  
+> Details: **[docs/GLM_FORK.md](docs/GLM_FORK.md)** · **[docs/FORK_MAINTENANCE.md](docs/FORK_MAINTENANCE.md)** · **[Release Notes `v1.2.11-glm-opt.1`](docs/releases/v1.2.11-glm-opt.1.md)**. All original upstream documentation, authors, and licenses ([LICENSE](LICENSE), [LICENSES.md](LICENSES.md)) are preserved below.
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>
 

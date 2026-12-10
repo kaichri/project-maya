@@ -2,9 +2,9 @@
 
 This document describes the local extensions, validated benchmarks, hardware requirements, and configuration options of the **`kaichri/project-maya`** fork (`glm-optimized` branch), maintained on top of official **[Project Maya (`mw00/project-maya`)](https://github.com/mw00/project-maya)**.
 
-- **Current upstream base:** `v1.2.9` (`5353726f`)
-- **Qualified reference commit:** RC2 `b12d0a99` (tag `ref/rc2-qualified-20261210`)
-- **Fork release line:** `v1.2.9-glm-opt.1` (see [docs/releases/v1.2.9-glm-opt.1.md](releases/v1.2.9-glm-opt.1.md))
+- **Current upstream base:** `v1.2.11` (`fd5ebf62`)
+- **Qualified RC2 baseline commit:** `b12d0a99` (immutable tag `ref/rc2-qualified-20261210`, based on `v1.2.9`)
+- **Fork release line:** `v1.2.11-glm-opt.1` (see [docs/releases/v1.2.11-glm-opt.1.md](releases/v1.2.11-glm-opt.1.md))
 - **Maintenance & upstream integration:** [docs/FORK_MAINTENANCE.md](FORK_MAINTENANCE.md)
 
 ---
@@ -13,7 +13,7 @@ This document describes the local extensions, validated benchmarks, hardware req
 
 The primary focus of this fork is **optimized single-GPU GLM-5.3-Flash inference** (both Maya GGUF and EXL3 quantizations) with hardware-adaptive memory management and hardened CUDA Graph lifecycles.
 
-- **Other model architectures** (DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash, Ling-3.2-air, Inkling 2 Mini/Small, Qwen4-35B-A3B) remain aligned with official upstream Project Maya, except where shared infrastructure (such as `BoundedGraphCache` in `include/maya/core/graph.hpp`) is present.
+- **Other model architectures** (DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash, Ling-3.2-air, Inkling 2 Mini/Small, Qwen4-35B-A3B including upstream `v1.2.10`/`v1.2.11` FITQ updates) remain aligned with official upstream Project Maya, except where shared infrastructure (such as `BoundedGraphCache` in `include/maya/core/graph.hpp`) is present.
 - **Default compatibility:** The GLM optimization stack is controlled via `MAYA_GLM_POLICY` / `MAYA_GLM_AUTO_PROFILE`. Setting `MAYA_GLM_POLICY=off` (or leaving it unset) keeps stock upstream GLM execution behavior, while retaining the `BoundedGraphCache` lifecycle hardening (configurable via `MAYA_GLM_GRAPH_CACHE_MAX`).
 - **Licensing & Attribution:** All original upstream licenses and copyright notices are preserved verbatim. Code modified by this fork resides exclusively in MIT-licensed paths ([LICENSE](../LICENSE)). The Qwen4 engine (`src/qwen4moe/`) is untouched and remains under the Project Maya Attribution License 1.0 ([LICENSES.md](../LICENSES.md)):
   > Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
@@ -117,6 +117,11 @@ Measured with the hardened evaluation methodology (fresh server per run, `--engi
 | **Maya-L** | 29.53 tok/s | 136/150 | 111/150 | **GO** |
 | **EXL3 3.05** | 41.95 tok/s | 135/150 | 105/150 | **GO** |
 | **EXL3 4.05** | 28.13 tok/s | 141/150 | 111/150 | **GO** |
+
+### `v1.2.11` Integration Regression Verification
+Upstream `v1.2.9 → v1.2.11` introduced two GLM-relevant changes: C++17 `popcount32` compatibility (`e812ca13`) and cooperative-launch spin-barrier guarding for `hc2`/`hc3` (`e9e838ae`, `be78325f`). After merging `v1.2.11` cleanly into `glm-optimized`, a fresh Release build (`sm_120`, CUDA 13.3, MSVC 14.44) passed targeted regression checks:
+- **Unit & CUDA Graph tests:** `glm_adaptive_policy_test` (7/7 PASS), `glm_layer_graph_test` (PASS: 96 steps, 92 captures, 116 replays, 22 evictions, 0 invalidations), `glm_stabilize_test` (5/5 PASS), `tools/check_hip_compat.py` (PASS), `tools.test_tokenizer_glm` (11/11 PASS).
+- **Hardened Maya-M decode check (~9.8K prompt / 512 decode, `n=2`, `--engine maya`, `/health` gate, GPU probe `17*23=391`, post-run mock scan clean):** **44.50 tok/s** and **45.80 tok/s** decode (`FullMirror` active, 12,096 experts mirrored in pinned RAM, 0 cooperative-launch refusals, 0 errors).
 
 ### Additional Validated Findings
 - **Speedup vs. Stock:** ~**47.1% decode throughput gain** over stock upstream in the historical 8K/256 ablation benchmark on Maya-M (`28.74 -> 42.28 tok/s`).

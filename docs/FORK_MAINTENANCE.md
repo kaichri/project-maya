@@ -13,9 +13,9 @@ This document defines the recurring maintenance workflow, release versioning, ha
 ### Branches
 | Branch | Role | Policy |
 |---|---|---|
-| `main` | Unmodified official upstream base | Fast-forward only from `upstream/main` or official upstream release tags (currently `v1.2.9`, `5353726f`). Never commit fork-only patches here. |
-| `glm-optimized` | Primary fork branch (qualified GLM optimization stack) | Based on RC2 (`b12d0a99`). Receives documented, qualified upstream merges and fork documentation/maintenance updates. |
-| `develop` | Optional experimental development branch | Branched from `glm-optimized` for exploratory work before promotion. |
+| `main` | Unmodified official upstream base | Fast-forward only from `upstream/main` or official upstream release tags (currently `v1.2.11`, `fd5ebf62`). Never commit fork-only patches here. |
+| `glm-optimized` | Primary fork branch & default branch on GitHub | Qualified GLM optimization stack merged with latest official upstream release (`v1.2.11`). |
+| `develop` | Local experimental development branch | Maintained locally for exploratory work before promotion (not published to GitHub unless needed). |
 | `pr/*` | Archived or optional future upstream contributions | `pr/glm-bounded-layer-graphs` (`49025e15`, PR1) is preserved unchanged. |
 
 ### Versioning & Tagging Scheme
@@ -25,7 +25,7 @@ Fork releases encode the exact official upstream base version:
 v<upstream-version>-glm-opt.<fork-revision>
 ```
 
-Example: **`v1.2.9-glm-opt.1`** (first fork release built on official Project Maya `v1.2.9`).
+Example: **`v1.2.11-glm-opt.1`** (first fork release built on official Project Maya `v1.2.11`).
 
 - Existing qualified reference tags (e.g. `ref/rc2-qualified-20261210` on `b12d0a99`) remain immutable.
 - Never publish model weights or large binary model files in git history or GitHub releases.
@@ -91,7 +91,7 @@ Official upstream workflows in `.github/workflows/` are preserved **unmodified**
 
 | Workflow | Scope | Runner Cost / Notes |
 |---|---|---|
-| `tests.yml` (upstream, unchanged) | Full upstream Python/server/tools suite + CPU C++ tests + **`qwen4moe`** CPU build & contract test | Free `ubuntu-latest`. Note: the `qwen4moe` job has a 60-minute timeout and is a known upstream runtime bottleneck unrelated to GLM. |
+| `tests.yml` (upstream, unchanged) | Full upstream Python/server/tools suite + CPU C++ tests + `qwen4moe` CPU build (`25m` with `ccache`) + path-gated `qwen4moe-emu` | Free `ubuntu-latest`. Note: upstream `v1.2.10` mitigated the earlier 60-minute `qwen4moe` CI bottleneck by splitting and gating `qwen4moe-emu`; Qwen4 jobs remain unrelated to GLM. |
 | `macos.yml` (upstream, unchanged) | Experimental Metal engine build/tests | Free `macos-latest` (public repos). Unrelated to CUDA GLM optimizations. |
 | `qwen4moe-gpu-build.yml` & `qwen4moe-windows-build.yml` (upstream, unchanged) | Multi-backend Qwen4MoE compile checks | Gated by PR labels / commit markers / manual dispatch; **0 runner minutes** on normal pushes. |
 | **`glm-fork-ci.yml` (fork-specific)** | Fast, targeted GLM fork regression gate on `glm-optimized` & `develop` | Free `ubuntu-latest` (~2–3 minutes). |
