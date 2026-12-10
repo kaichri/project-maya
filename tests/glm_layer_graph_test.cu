@@ -238,7 +238,7 @@ int main() {
         };
         check(cudaStreamSynchronize(stream));
         graphs.clear();
-        graphs.set_max_per_layer(maya::core::glmfast::LayerGraphs::kDefaultMaxSingle, maya::core::glmfast::LayerGraphs::kDefaultMaxSingle);
+        graphs.set_max_per_layer(24, 24);
         const uint64_t ev0 = graphs.evictions;
         uint64_t rep1 = 0, rep2 = 0;
         run_window_pass(graphs, 40, rep1);
