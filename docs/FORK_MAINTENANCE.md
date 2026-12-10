@@ -60,7 +60,7 @@ Do **not** re-port the optimization stack from scratch on each upstream release,
 6. **Create an optimized Release build (in a fresh build directory):**
    Record the exact CMake configure/build flags and the resulting `maya.exe` SHA-256 hash. If `cicc` crashes during CUDA compilation, perform a clean rebuild rather than trusting an incremental resume.
 7. **Run targeted qualification tests proportional to the actual change scope:**
-   - **Always:** CPU unit tests (`glm_adaptive_policy_test`, `glm_memory_test`, `glm_no_reuse_test`, `glm_numa_diag_test`, `glm_verify_commit_test`), CUDA graph/regression tests (`glm_layer_graph_test`, `glm_stabilize_test`), and `tools/check_hip_compat.py`.
+   - **Always:** CPU unit tests (`glm_adaptive_policy_test`, `glm_memory_test`, `glm_no_reuse_test`, `glm_numa_diag_test`, `glm_verify_commit_test`), CUDA graph/regression tests (`glm_layer_graph_test`, `glm_stabilize_test`), `tools/check_hip_compat.py`, and **mandatory Intel source-pass & portability checks** (`python -m unittest tools.test_intel_src_pass tools.test_port_portability` — auditing all `LINE_PATCH` and `KEEP_AMD` entries in `tools/intel_src_pass.py` after every merge).
    - **If GLM diff is empty:** Compact 8K/512 decode comparison + sanity check using the hardened test harness.
    - **If GLM diff is non-empty:** Full qualification across all four supported GLM quantizations (Maya-M, Maya-L, EXL3 3.05, EXL3 4.05), including double-run reproducibility and Compute Sanitizer (`memcheck`/`racecheck`) if graph/kernel code changed.
 8. **Promote & tag the new fork version:**
@@ -100,7 +100,7 @@ Official upstream workflows in `.github/workflows/` are preserved **unmodified**
 - Compiles and executes **`tests/glm_adaptive_policy_test.cpp`** (`-std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror`) — 7-group adaptive policy and resource budget matrix.
 - Compiles and executes upstream GLM CPU unit tests (`glm_memory_test`, `glm_no_reuse_test`, `glm_numa_diag_test`, `glm_verify_commit_test`).
 - Runs `tools/check_hip_compat.py` (ensures CUDA-to-HIP symbol mapping hygiene).
-- Runs targeted Python unit tests for GLM tokenizer and core server/tooling contracts.
+- Runs targeted Python unit tests permanently enabled in fork CI: `tools.test_tokenizer_glm`, `tools.test_intel_src_pass` (verifying all `LINE_PATCH` / `KEEP_AMD` tables on the tree), and `tools.test_port_portability`.
 
 ### What Remains Local GPU Qualification
 GitHub's free runners do not have NVIDIA GPUs. Therefore, the following validations run locally on the test workstation before tagging a fork release (no paid runners or cloud GPUs):
