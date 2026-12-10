@@ -4,7 +4,7 @@ This document describes the local extensions, validated benchmarks, hardware req
 
 - **Current upstream base:** `v1.2.11` (`fd5ebf62`)
 - **Qualified RC2 baseline commit:** `b12d0a99` (immutable tag `ref/rc2-qualified-20261210`, based on `v1.2.9`)
-- **Fork release line:** `v1.2.11-glm-opt.1` (see [docs/releases/v1.2.11-glm-opt.1.md](releases/v1.2.11-glm-opt.1.md))
+- **Fork release line:** `v1.2.11-glm-opt.2` (see [docs/releases/v1.2.11-glm-opt.2.md](releases/v1.2.11-glm-opt.2.md))
 - **Maintenance & upstream integration:** [docs/FORK_MAINTENANCE.md](FORK_MAINTENANCE.md)
 
 ---
