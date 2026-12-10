@@ -37,10 +37,29 @@
 #endif
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <emmintrin.h>
+#if !defined(__clang__)
+#include <intrin.h>
+#endif
 #endif
 
 namespace maya::core {
 namespace glmfast {
+// Host popcount without requiring C++20 <bit> in .cu translation units (nvcc defaults to -std=c++17).
+inline int popcount32(unsigned int x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(x);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    return (int) __popcnt(x);
+#else
+    int n = 0;
+    while (x != 0u) {
+        x &= x - 1u;
+        ++n;
+    }
+    return n;
+#endif
+}
+
 inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string(what) + ": " + cudaGetErrorString(e);
