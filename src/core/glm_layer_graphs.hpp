@@ -3,6 +3,7 @@
 
 #include "maya/core/graph.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -13,6 +14,12 @@ namespace maya::core::glmfast {
 
 class LayerGraphs {
 public:
+    // RC1-validated defaults (every RC1 benchmark run used them implicitly; the env override was never
+    // exercised there). Seg ids (>= 200) hold multi-layer DSA graphs with unbounded bucket cardinality,
+    // so seg stays small; the Cap-Sweep in the RC1 integration decides 8 vs PR1's 24 from measurements.
+    static constexpr size_t kDefaultMaxSingle = 8u;
+    static constexpr size_t kDefaultMaxSeg = 4u;
+
     struct Key {
         unsigned long long cpu_plan = 0;
         const float* residual = nullptr;
@@ -32,23 +39,8 @@ public:
                    promote_min == b.promote_min && miss_w == b.miss_w && miss_from == b.miss_from &&
                    dsa_bucket == b.dsa_bucket;
         }
-    };
-
-    struct GraphId {
-        int layer = 0;
-        unsigned long long cpu_plan = 0;
-        const float* residual = nullptr;
-        const float* other = nullptr;
-        bool all_resident = false;
-        int pipe_t = -1;
-        bool abl = false;
-        int promote_min = -1;
-        float miss_w = -1.0f;
-        int miss_from = -1;
-        int dsa_bucket = -1;
-
-        bool operator<(const GraphId& b) const {
-            if (layer != b.layer) return layer < b.layer;
+        // Order mirrors the old GraphId ordering (layer is the outer map key here).
+        bool operator<(const Key& b) const {
             if (abl != b.abl) return b.abl;
             if (pipe_t != b.pipe_t) return pipe_t < b.pipe_t;
             if (cpu_plan != b.cpu_plan) return cpu_plan < b.cpu_plan;
@@ -69,12 +61,12 @@ public:
     bool enqueue(int layer, Key key, cudaStream_t stream, uint64_t& expected, uint64_t requests,
                  const std::function<bool()>& body, bool& replayed, std::string& err) {
         replayed = false;
-        const GraphId gid{layer, key.cpu_plan, key.residual, key.other, key.all_resident, key.pipe_t, key.abl,
-                          key.promote_min, key.miss_w, key.miss_from, key.dsa_bucket};
-        auto it = entries_.find(gid);
-        if (it != entries_.end()) {
-            if (!it->second.graph.launch(stream, err)) return false;
-            it->second.last_use = ++use_seq_;
+        capture_failed = false;
+        auto& cache = layers_[layer];
+        cache.set_max_entries(effective_max_per_layer(layer));
+
+        if (const CapturedGraph* hit = cache.find(key)) {
+            if (!hit->launch(stream, err)) return false;
             expected += requests;
             replayed = true;
             ++replays;
@@ -82,9 +74,8 @@ public:
         }
 
         const uint64_t before = expected;
-        Entry entry;
-        entry.key = key;
-        if (!entry.graph.begin(stream, err)) {
+        CapturedGraph graph;
+        if (!graph.begin(stream, err)) {
             (void) cudaGetLastError();
             capture_failed = true;
             return false;
@@ -103,70 +94,77 @@ public:
             capture_failed = true;
             return false;
         }
-        if (!entry.graph.end(stream, err)) {
+        if (!graph.end(stream, err)) {
             (void) cudaGetLastError();
             expected = before;
             capture_failed = true;
             return false;
         }
-        if (!entry.graph.launch(stream, err)) {
+        // Insert before launching so that if eviction needs to drain `stream`, it waits only for
+        // prior work (not the newly captured graph) and a sync error cannot destroy an
+        // already-launched handle. (PR1 lifecycle hardening, ported.)
+        const uint64_t ev_before = cache.evictions();
+        const CapturedGraph* stored = nullptr;
+        if (!cache.insert(key, std::move(graph), stream, err, nullptr, &stored)) {
+            expected = before;
+            // Deviation from PR1 (deliberate): mark capture_failed so RC1's graph_fallback can run
+            // the body directly instead of hard-failing the request on an eviction-sync error.
+            capture_failed = true;
+            return false;
+        }
+        evictions += cache.evictions() - ev_before;
+        if (!stored->launch(stream, err)) {
             expected = before;
             return false;
         }
-        entry.last_use = ++use_seq_;
-        auto inserted = entries_.emplace(gid, std::move(entry)).first;
         ++captures;
-        // Bounded LRU eviction per layer id (prevents unbounded CUDA graph accumulation as dsa_bucket grows).
-        const size_t limit = max_entries_for_layer(layer);
-        if (limit > 0) {
-            size_t count = 0;
-            auto oldest = entries_.end();
-            for (auto iter = entries_.begin(); iter != entries_.end(); ++iter) {
-                if (iter->first.layer != layer) continue;
-                ++count;
-                if (iter == inserted) continue;
-                if (oldest == entries_.end() || iter->second.last_use < oldest->second.last_use)
-                    oldest = iter;
-            }
-            if (count > limit && oldest != entries_.end()) {
-                // Ensure the evicted executable graph is no longer in flight before destruction.
-                cudaStreamSynchronize(stream);
-                entries_.erase(oldest);
-                ++evictions;
-            }
-        }
         return true;
     }
 
-    void clear() { entries_.clear(); }
-    size_t size() const { return entries_.size(); }
-    void set_max_per_layer(size_t seg_max, size_t single_max) {
-        max_per_layer_seg_ = seg_max;
-        max_per_layer_single_ = single_max;
+    void clear() { layers_.clear(); }
+    size_t size() const {
+        size_t n = 0;
+        for (const auto& kv : layers_) n += kv.second.size();
+        return n;
     }
+    size_t layer_size(int layer) const {
+        const auto it = layers_.find(layer);
+        return it == layers_.end() ? 0u : it->second.size();
+    }
+    // RC1 two-class override (seg ids >= 200 vs single): kept verbatim so existing tests/callers compile.
+    void set_max_per_layer(size_t seg_max, size_t single_max) {
+        cap_override_ = true;
+        cap_override_seg_ = seg_max;
+        cap_override_single_ = single_max;
+    }
+    size_t max_per_layer(int layer) const { return effective_max_per_layer(layer); }
     uint64_t captures = 0, replays = 0, invalidations = 0, evictions = 0;
     bool capture_failed = false;   // set by a failed capture (see enqueue); the caller clears it
 
 private:
-    size_t max_entries_for_layer(int layer) const {
-        if (max_per_layer_seg_ > 0 || max_per_layer_single_ > 0)
-            return layer >= 200 ? max_per_layer_seg_ : max_per_layer_single_;
-        static const int env_cap = [] {
-            const char* v = std::getenv("MAYA_GLM_GRAPH_CACHE_MAX");
-            return v != nullptr ? std::atoi(v) : 0;
-        }();
-        if (env_cap > 0) return (size_t) env_cap;
-        return layer >= 200 ? 4u : 8u;
+    static size_t parse_env_cap() {
+        const char* v = std::getenv("MAYA_GLM_GRAPH_CACHE_MAX");
+        if (v == nullptr || v[0] == '\0') return kDefaultMaxSingle;
+        errno = 0;
+        char* end = nullptr;
+        const long long n = std::strtoll(v, &end, 10);
+        if (errno != 0 || end == v || *end != '\0' || n < 0) return kDefaultMaxSingle;
+        return (size_t) n;   // 0 = unbounded compatibility mode (new vs RC1's atoi>0-only branch)
     }
-    struct Entry {
-        Key key;
-        CapturedGraph graph;
-        uint64_t last_use = 0;
-    };
-    size_t max_per_layer_seg_ = 0;
-    size_t max_per_layer_single_ = 0;
-    uint64_t use_seq_ = 0;
-    std::map<GraphId, Entry> entries_;
+
+    size_t effective_max_per_layer(int layer) const {
+        if (cap_override_) return layer >= 200 ? cap_override_seg_ : cap_override_single_;
+        static const size_t env_cap = parse_env_cap();
+        // An explicit env value applies to both classes (as in RC1); invalid/unset falls back class-wise.
+        const bool env_set = std::getenv("MAYA_GLM_GRAPH_CACHE_MAX") != nullptr;
+        if (env_set) return env_cap;
+        return layer >= 200 ? kDefaultMaxSeg : kDefaultMaxSingle;
+    }
+
+    bool cap_override_ = false;
+    size_t cap_override_seg_ = 0;
+    size_t cap_override_single_ = 0;
+    std::map<int, BoundedGraphCache<Key>> layers_;
 };
 
 }  // namespace maya::core::glmfast

@@ -5783,10 +5783,11 @@ void Glm5Model::fast_destroy() {
     if (F->copy) cudaStreamSynchronize(F->copy);
     if (F->ps) cudaStreamSynchronize(F->ps);
     if (F->kda_graphs.captures || F->kda_graphs.replays)
-        std::fprintf(stderr, "glm KDA graphs: %llu captures, %llu replays, %llu invalidations\n",
+        std::fprintf(stderr, "glm KDA graphs: %llu captures, %llu replays, %llu invalidations, %llu evictions\n",
                      (unsigned long long) F->kda_graphs.captures,
                      (unsigned long long) F->kda_graphs.replays,
-                     (unsigned long long) F->kda_graphs.invalidations);
+                     (unsigned long long) F->kda_graphs.invalidations,
+                     (unsigned long long) F->kda_graphs.evictions);
     F->kda_graphs.clear();
     if (F->helper_owned_d) cudaFree(F->helper_owned_d);
     if (F->cpu_ans_h) cudaFreeHost(F->cpu_ans_h);
