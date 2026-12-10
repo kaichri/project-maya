@@ -3,7 +3,7 @@
 > **Optimized GLM Fork (`kaichri/project-maya` — branch `glm-optimized`, release `v1.2.11-glm-opt.1`)**  
 > Maintained on top of official **[Project Maya (`mw00/project-maya`)](https://github.com/mw00/project-maya) `v1.2.11`**, adding an opt-in, qualified optimization stack for **GLM-5.3-Flash** inference:
 > - **~47% measured decode speedup** over stock in historical 8K/256 ablation benchmarks (`28.74 → 42.28 tok/s`)
-> - **Up to 44.19 tok/s native decode** on a single RTX 5090 (qualified RC2 8K/512; verified at `44.5–45.8 tok/s` on `v1.2.11` Maya-M)
+> - **Up to 44.19 tok/s native decode** on a single RTX 5090 (full 4-quant RC2 qualification on `v1.2.9` at 8K/512; `v1.2.11` merge validated via compact unit/graph & Maya-M regression checks)
 > - **Adaptive RAM/VRAM management** (`MAYA_GLM_POLICY=auto`) with automatic fallback tiers (`FullMirror` → `StandardOffload` → `SsdOffload`)
 > - **Hardened CUDA Graph stability** (`BoundedGraphCache` LRU eviction with stream drain, hybrid defaults `8/4`, Compute Sanitizer clean)
 > - **Four qualified GLM quantizations** (`Maya-M`, `Maya-L`, `EXL3 3.05`, `EXL3 4.05` — all `GO`) and **long-context validated up to 128K**
