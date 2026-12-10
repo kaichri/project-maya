@@ -1,5 +1,9 @@
 <p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
 
+> **Optimized GLM Fork (`kaichri/project-maya` — branch `glm-optimized`)**  
+> This fork tracks official [Project Maya (`mw00/project-maya`)](https://github.com/mw00/project-maya) (currently based on `v1.2.9`) and adds a qualified, opt-in optimization stack focused on **GLM-5.3-Flash** inference (Full RAM Mirror, Soft-Spare & Dual-EMA, Fork-Overlap & Split-Fetch, Attention-Prefetch, CUDA Graph optimizations, `BoundedGraphCache` lifecycle hardening, and hardware-adaptive resource management). Other model architectures remain aligned with official upstream unless shared components are involved.  
+> See **[docs/GLM_FORK.md](docs/GLM_FORK.md)** (features, validated benchmarks, hardware tiers, configuration), **[docs/FORK_MAINTENANCE.md](docs/FORK_MAINTENANCE.md)** (upstream integration, CI & hardened testing), and **[docs/releases/v1.2.9-glm-opt.1.md](docs/releases/v1.2.9-glm-opt.1.md)** (release notes). All original upstream documentation, authors, and licenses ([LICENSE](LICENSE), [LICENSES.md](LICENSES.md)) are preserved below.
+
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>
 
 <h1 align="center">Project Maya</h1>

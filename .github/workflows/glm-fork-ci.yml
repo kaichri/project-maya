@@ -1,0 +1,51 @@
+# Fork-specific fast validation for the GLM-optimized branch (free ubuntu-latest runner only).
+# Upstream workflows (tests.yml, macos.yml, qwen4moe-*.yml) remain untouched so no upstream tests are disabled.
+name: glm-fork-ci
+
+on:
+  push:
+    branches:
+      - glm-optimized
+      - develop
+  pull_request:
+    branches:
+      - glm-optimized
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  glm-unit-and-compat:
+    name: GLM CPU unit tests & compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python packages
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
+      - name: HIP symbol compatibility check (include/maya/hip_compat)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      - name: GLM adaptive policy & resource budget unit tests (CPU)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_adaptive_policy_test.cpp -o "$RUNNER_TEMP/glm_adaptive_policy_test"
+          "$RUNNER_TEMP/glm_adaptive_policy_test"
+      - name: Upstream GLM CPU unit tests
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
+          "$RUNNER_TEMP/glm_memory_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude -Itests/glm_dsa tests/glm_dsa/glm_no_reuse_test.cpp -o "$RUNNER_TEMP/glm_no_reuse_test"
+          "$RUNNER_TEMP/glm_no_reuse_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_numa_diag_test.cpp -o "$RUNNER_TEMP/glm_numa_diag_test"
+          "$RUNNER_TEMP/glm_numa_diag_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
+          "$RUNNER_TEMP/glm_verify_commit_test"
+      - name: Targeted GLM Python tests
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m unittest tools.test_tokenizer_glm -v
