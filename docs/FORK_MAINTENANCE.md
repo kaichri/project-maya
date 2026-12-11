@@ -2,6 +2,12 @@
 
 This document defines the recurring maintenance workflow, release versioning, hardened qualification procedure, CI strategy, and upstream PR policy for **`kaichri/project-maya`**.
 
+> **Testing and qualification** follow the binding, adaptive **[docs/TEST_STRATEGY.md](TEST_STRATEGY.md)**
+> (Fail Fast — Test the Change First — Expand Incrementally): impact analysis first, one
+> reference quantization (Maya-M) until the early gates pass, Phase 5 plus the mandatory
+> checks below only for a release. This document keeps the branch/tag/release/CI policy; the
+> test *procedure* lives in `TEST_STRATEGY.md`.
+
 ---
 
 ## 1. Repository, Remotes & Branch Structure
@@ -45,7 +51,7 @@ Example: **`v1.2.11-glm-opt.1`** (first fork release built on official Project M
 
 ## 2. Reusable Upstream Release Integration Workflow
 
-Do **not** re-port the optimization stack from scratch on each upstream release, and do **not** run full rebuilds or full 150-task quality suites when the upstream diff does not touch GLM paths and comparable results already exist.
+Do **not** re-port the optimization stack from scratch on each upstream release, and do **not** run full rebuilds or full 150-task quality suites when the upstream diff does not touch GLM paths and comparable results already exist. The phase order and gates come from [TEST_STRATEGY.md](TEST_STRATEGY.md); the checks in step 7 below are its Phase 5 / mandatory layer.
 
 1. **Fetch the new official release:**
    ```sh

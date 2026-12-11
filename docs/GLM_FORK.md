@@ -6,6 +6,7 @@ This document describes the local extensions, validated benchmarks, hardware req
 - **Qualified RC2 baseline commit:** `b12d0a99` (immutable tag `ref/rc2-qualified-20261210`, based on `v1.2.9`)
 - **Fork release line:** `v1.2.11-glm-opt.2` (see [docs/releases/v1.2.11-glm-opt.2.md](releases/v1.2.11-glm-opt.2.md))
 - **Maintenance & upstream integration:** [docs/FORK_MAINTENANCE.md](FORK_MAINTENANCE.md)
+- **Testing & qualification strategy:** [docs/TEST_STRATEGY.md](TEST_STRATEGY.md) (binding, adaptive)
 
 ---
 
@@ -109,7 +110,7 @@ Additional automatic guardrails:
 - **Toolchain:** CUDA 13.3 (`sm_120`), MSVC 14.44, Ninja, Release (`/O2 /Ob2 /DNDEBUG`)
 
 ### Qualified RC2 Results (`b12d0a99`, `ref/rc2-qualified-20261210`)
-Measured with the hardened evaluation methodology (fresh server per run, `--engine maya`, `/health` gate, verified binary SHA-256, real GPU probe inference, post-run mock scan, controlled sampling, 150-task suite):
+Measured with the hardened evaluation methodology (fresh server per run, `--engine maya`, `/health` gate, verified binary SHA-256, real GPU probe inference, post-run mock scan, controlled sampling, 150-task suite). Per [TEST_STRATEGY.md](TEST_STRATEGY.md) Phase 5:
 
 | Quantization | Decode 8K/512 | Functional | Strict | Status |
 |---|---:|---:|---:|---|
