@@ -14,9 +14,17 @@ This document defines the recurring maintenance workflow, release versioning, ha
 | Branch | Role | Policy |
 |---|---|---|
 | `main` | Unmodified official upstream base | Fast-forward only from `upstream/main` or official upstream release tags (currently `v1.2.11`, `fd5ebf62`). Never commit fork-only patches here. |
-| `glm-optimized` | Primary fork branch & default branch on GitHub | Qualified GLM optimization stack merged with latest official upstream release (`v1.2.11`). |
+| `glm-optimized` | Primary fork branch & default branch on GitHub | **The only permanently maintained custom branch.** Carries every fork optimization and fix, merged with the latest official upstream release (`v1.2.11`). |
+| `feat/*`, `int/*` | Temporary work branches (feature, integration) | Short-lived. Created for one change or one upstream merge, used for build/qualification, then removed after the change has landed on `glm-optimized`. Not kept as long-term branches. |
 | `develop` | Local experimental development branch | Maintained locally for exploratory work before promotion (not published to GitHub unless needed). |
 | `pr/*` | Archived or optional future upstream contributions | `pr/glm-bounded-layer-graphs` (`49025e15`, PR1) is preserved unchanged. |
+
+**Milestone security = immutable reference tags, not branches.** Every qualified release candidate
+(RC1, RC2, RC3, …) is pinned by an immutable annotated `ref/` tag on its exact commit
+(e.g. `ref/rc2-qualified-20261210` on `b12d0a99`, `ref/rc3-qualified-20261211` on `54cf4b7b`).
+The `ref/` tag — not a lingering `feat/*`/`int/*` branch — is the durable record of what was
+qualified and how to roll back. A temporary branch may be deleted once its commits are on
+`glm-optimized` and the corresponding `ref/` tag exists.
 
 ### Versioning & Tagging Scheme
 Fork releases encode the exact official upstream base version:
@@ -28,6 +36,9 @@ v<upstream-version>-glm-opt.<fork-revision>
 Example: **`v1.2.11-glm-opt.1`** (first fork release built on official Project Maya `v1.2.11`).
 
 - Existing qualified reference tags (e.g. `ref/rc2-qualified-20261210` on `b12d0a99`) remain immutable.
+- A small fix that was qualified on an earlier base (e.g. RC3 on the RC2/v1.2.9 base) is carried to
+  `glm-optimized` as a forward cherry-pick after verifying it applies cleanly to the current tree;
+  the fix keeps its own `ref/` tag on its original commit. No history rewrite, no force-push.
 - Never publish model weights or large binary model files in git history or GitHub releases.
 
 ---
