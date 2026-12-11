@@ -10,6 +10,15 @@
 
 namespace maya::core::glmfast {
 
+// RC3 - the zero-fence device route path (ece9c1f7) allocates no ring entry: its route kernel writes a device
+// DevRouteRec and returns early, and the token path's fast_boundary books the route after a D2H. A batched step of
+// several conversations (MAYA_GLM_SEQS >= 2, --parallel >= 2) runs one route per row through the token path's own
+// kernels but books it with ++expected and a ring entry, so mixing both on the one shared device seq counter
+// desynchronises fast_service's ring match and hangs the next fast_boundary ("decode: after token 2"). The device
+// route path is therefore allowed only with a single sequence; with several, every route goes through the ring, as
+// upstream does. (tested: tests/glm_devroute_policy_test.cu)
+inline bool dev_route_allowed(int seq_count) { return seq_count == 1; }
+
 // The all-resident launch skip (MAYA_GLM_RESIDENT_SKIP; the complete pool was here too until v1.1.35): on by
 // default on AMD, where the Strix / Gorgon Halo APUs hold every expert (measured there); an NVIDIA build launches
 // every route's kernels unless the setting is 1.  The setting, when given, wins either way.

@@ -2255,8 +2255,23 @@ bool Glm5Model::fast_setup(std::string& err) {
                              dev_, gf::kSoftVictims, (int) F->soft_uncond);
             }
             const char* dr_env = getenv("MAYA_GLM_DEV_ROUTE");
-            F->dev_route_on = (dr_env != nullptr && std::atoi(dr_env) != 0) &&
-                              getenv("MAYA_GLM_ROUTE_LOG") == nullptr && !glmfast::route_dumping();
+            // RC3: the zero-fence device route path posts no ring entry (the kernel writes a DevRouteRec to VRAM and
+            // returns early) - its completion is booked at the token path's fast_boundary. The batched rows of
+            // several conversations (--parallel >= 2, MAYA_GLM_SEQS >= 2) run one route per row through the token
+            // path's kernels but book it with ++expected and a ring entry: mixing both on the one shared device
+            // seq counter desynchronises the service thread and hangs the next fast_boundary (issue: C2 "after
+            // token 2"). Gate the device route path to a single sequence; with several conversations every route
+            // goes through the ring, as upstream does. fork_overlap stays on where safe (it falls back to the ring).
+            const bool dr_wanted = dr_env != nullptr && std::atoi(dr_env) != 0 &&
+                                   getenv("MAYA_GLM_ROUTE_LOG") == nullptr && !glmfast::route_dumping();
+            const bool dr_single_seq = glmfast::dev_route_allowed(seq_count());
+            F->dev_route_on = dr_wanted && dr_single_seq;
+            if (dr_wanted && !dr_single_seq) {
+                std::fprintf(stderr,
+                             "glm fast: CUDA%d the zero-fence device route path is off with %d sequences at once "
+                             "(--parallel %d) - every route goes through the ring (fast_boundary books it)\n",
+                             dev_, seq_count(), seq_count());
+            }
             if (F->dev_route_on) {
                 const size_t dr_bytes = (size_t) NL * sizeof(gf::DevRouteRec);
                 if (cudaHostAlloc((void**) &F->dev_routes_h, dr_bytes, cudaHostAllocDefault) != cudaSuccess ||
